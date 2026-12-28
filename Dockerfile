@@ -20,7 +20,6 @@ COPY backend/app/ backend/app/
 COPY backend/tests/fixtures/demo_rank.json backend/tests/fixtures/
 COPY --from=dashboard /ui/dist/ frontend/dist/
 USER 10001:10001
-VOLUME ["/data"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["python", "-c", "import http.client,os; c=http.client.HTTPConnection('127.0.0.1',int(os.environ['PORT']),timeout=3); c.request('GET','/health',headers={'Host':os.getenv('BOUNTYSENSE_HOSTS','localhost').split(',')[0].strip()}); raise SystemExit(c.getresponse().status!=200)"]
