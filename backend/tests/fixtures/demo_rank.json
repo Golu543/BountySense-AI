@@ -1,0 +1,89 @@
+{
+  "results": [
+    {
+      "repo": "example/synthetic-demo",
+      "title": "[DEMO] Python pytest fix",
+      "url": "https://github.com/example/synthetic-demo/issues/1",
+      "reason": "unclear_amount",
+      "title_amounts": [],
+      "payment": "unverified",
+      "eligibility": "unknown",
+      "competing_prs": null,
+      "comment_count": 0,
+      "created_at": null,
+      "status": "manual_review",
+      "evidence": [
+        {
+          "kind": "repo_role_amount",
+          "role": "MEMBER",
+          "author": "simulation",
+          "amounts": [
+            "100"
+          ],
+          "url": "https://github.com/example/synthetic-demo/issues/1",
+          "excerpt": "Bounty: $100",
+          "date": null
+        }
+      ],
+      "comments_seen": 0,
+      "proposal_signals": 0,
+      "timeline_complete": true,
+      "linked_prs": {},
+      "open_prs_seen": 0
+    },
+    {
+      "repo": "example/synthetic-demo",
+      "title": "[DEMO] React dashboard",
+      "url": "https://github.com/example/synthetic-demo/issues/2",
+      "reason": "unclear_amount",
+      "title_amounts": [],
+      "payment": "unverified",
+      "eligibility": "unknown",
+      "competing_prs": null,
+      "comment_count": 0,
+      "created_at": null,
+      "status": "manual_review",
+      "evidence": [
+        {
+          "kind": "repo_role_amount",
+          "role": "MEMBER",
+          "author": "simulation",
+          "amounts": [
+            "200"
+          ],
+          "url": "https://github.com/example/synthetic-demo/issues/2",
+          "excerpt": "Bounty: $200",
+          "date": null
+        }
+      ],
+      "comments_seen": 0,
+      "proposal_signals": 0,
+      "timeline_complete": true,
+      "linked_prs": {},
+      "open_prs_seen": 0
+    },
+    {
+      "repo": "example/synthetic-demo",
+      "title": "[DEMO] Python parser",
+      "url": "https://github.com/example/synthetic-demo/issues/3",
+      "reason": "unclear_amount",
+      "title_amounts": [],
+      "payment": "unverified",
+      "eligibility": "unknown",
+      "competing_prs": null,
+      "comment_count": 0,
+      "created_at": null,
+      "status": "unclear_or_conflicting",
+      "evidence": [],
+      "comments_seen": 0,
+      "proposal_signals": 0,
+      "timeline_complete": true,
+      "linked_prs": {},
+      "open_prs_seen": 0
+    }
+  ],
+  "scanned": 3,
+  "warnings": [
+    "Synthetic examples only. No real offers."
+  ]
+}

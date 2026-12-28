@@ -1,0 +1,27 @@
+services:
+  dashboard:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-8000}:${PORT:-8000}"
+    environment:
+      PORT: "${PORT:-8000}"
+      BOUNTYSENSE_HOSTS: "${BOUNTYSENSE_HOSTS:-localhost,127.0.0.1}"
+      BOUNTYSENSE_DOCS: "${BOUNTYSENSE_DOCS:-0}"
+      BOUNTYSENSE_SEARCH_RPM: "${BOUNTYSENSE_SEARCH_RPM:-6}"
+      BOUNTYSENSE_CHECKS: "${BOUNTYSENSE_CHECKS:-4}"
+      BOUNTYSENSE_PAGES: "${BOUNTYSENSE_PAGES:-2}"
+      BOUNTYSENSE_TTL: "${BOUNTYSENSE_TTL:-600}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+    volumes:
+      - reviews:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 55s
+
+volumes:
+  reviews:

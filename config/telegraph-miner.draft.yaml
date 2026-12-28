@@ -1,0 +1,27 @@
+{
+  "version": "1",
+  "kind": "miner",
+  "slug": "replace-with-unique-slug",
+  "name": "DRAFT - replace with operator identity",
+  "protocol": "generic",
+  "description": "GitHub lead review, PyPI project metadata, Crossref titles and World Bank capitals. Limited topic coverage.",
+  "base_url": "https://replace-me.invalid",
+  "rate_limit_per_sec": 1,
+  "endpoints": [
+    {
+      "path": "/search",
+      "external_path": "/miner/v1/search",
+      "method": "POST",
+      "description": "Find GitHub bounties or issues, look up a PyPI package or version, find papers on a topic, or ask for a country capital.",
+      "intents": ["WEB_SEARCH_GENERAL"],
+      "params": {
+        "body": {
+          "required": [
+            {"name":"query","type":"string","intents":["WEB_SEARCH_GENERAL"],"description":"One supported English request, 1 to 400 characters."}
+          ]
+        }
+      }
+    }
+  ],
+  "semantics": {"supported_intents":["WEB_SEARCH_GENERAL"]}
+}

@@ -1,0 +1,65 @@
+"""Small, deliberately closed grammar for GitHub bounty searches."""
+from dataclasses import dataclass
+from decimal import Decimal
+import re
+
+LANGUAGES = ("python", "typescript", "javascript", "go", "rust", "java", "ruby", "php")
+SKILLS = ("react", "fastapi", "django", "pytest", "vue", "node.js", "flask")
+NUMBER = r"\$?\s*(\d{1,6}(?:\.\d{1,2})?)\b"
+RANGE = re.compile(r"\bbetween\s+" + NUMBER + r"\s+and\s+" + NUMBER)
+BOUND = re.compile(r"\b(above|over|more than|at least|below|under|less than|at most)\s+" + NUMBER)
+TARGET = re.compile(r"\b(?:bount(?:y|ies)|issues?|tasks?|opportunit(?:y|ies))\b")
+
+
+class Unsupported(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Filters:
+    language: str | None
+    skill: str | None
+    minimum: Decimal
+    maximum: Decimal
+    beginner: bool
+    low_competition: bool
+
+
+def parse(query: str) -> Filters:
+    text = " ".join(query.lower().split())
+    if not TARGET.search(text):
+        raise Unsupported("Only GitHub bounty and issue searches are supported.")
+    intro = re.fullmatch(r"i know ([\w.+]+) and ([\w.+]+)\.\s*find suitable (bounties|issues|tasks)[.!]?", text)
+    if intro:
+        text = " ".join(intro.groups())
+    text = re.sub(r"\b(?:with )?rewards? (?=above|over|more than|at least|below|under|less than|at most|between)", "", text)
+    if re.search(r"\b(?:not|except|excluding|without|or)\b", text):
+        raise Unsupported("Use positive constraints only.")
+    low, high = Decimal("0.01"), Decimal("100000")
+    if match := RANGE.search(text):
+        low, high = map(Decimal, match.groups())
+        text = RANGE.sub(" ", text, count=1)
+    elif match := BOUND.search(text):
+        op, amount = match.groups()
+        value = Decimal(amount)
+        if op in ("above", "over", "more than", "at least"):
+            low = value if op == "at least" else value + Decimal("0.01")
+        else:
+            high = value if op == "at most" else value - Decimal("0.01")
+        text = BOUND.sub(" ", text, count=1)
+    if not Decimal("0.01") <= low <= high <= 100000:
+        raise Unsupported("Use one ordered USD range from $0.01 to $100000.")
+
+    beginner = re.compile(r"\b(?:beginner(?:[ -]friendly|s)?|good first|easy)\b")
+    competition = re.compile(r"\blow[ -]competition\b")
+    easy, quiet = bool(beginner.search(text)), bool(competition.search(text))
+    text = competition.sub(" ", beginner.sub(" ", TARGET.sub(" ", text)))
+    text = re.sub(r"\b(?:please|find|show|me|search|for|list|github|open[- ]source|open|paid|with|in|on|usd|the|a|some)\b",
+                  " ", text)
+    tokens = set(text.strip(" .?!").split())
+    languages, skills = tokens.intersection(LANGUAGES), tokens.intersection(SKILLS)
+    if tokens - languages - skills or len(languages) > 1 or len(skills) > 1:
+        raise Unsupported("Unknown or ambiguous filters. Use one supported language and skill.")
+    if not languages and not skills and not re.search(r"\bbount(?:y|ies)\b", query, re.I):
+        raise Unsupported("Specify a bounty, supported language or skill.")
+    return Filters(next(iter(languages), None), next(iter(skills), None), low, high, easy, quiet)

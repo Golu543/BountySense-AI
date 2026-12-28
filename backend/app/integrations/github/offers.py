@@ -1,0 +1,143 @@
+"""Miner-only normalization. Keep the original audit and citation gates."""
+import re
+
+from . import boards, verify
+
+REQUEST = re.compile(
+    r"\b(?:(?:bounty|reward) request|request(?:ing|ed)? (?:a |an )?(?:\$|bounty|reward)|"
+    r"requesting|seeking|looking for|please (?:add|fund)|"
+    r"wish(?:ing)? for|can anyone|would anyone|example|hypothetical)\b", re.I)
+UNIT = re.compile(
+    r"(?:\$\s*|USD\s+)[\d,.]+\s*(?:\(([a-z]{2,10})\)|"
+    r"(credits?|points?|tokens?|USDT|USDC|ETH|BTC|CAD|AUD|EUR|INR|GBP|LT|RTC)\b)", re.I)
+FOREIGN = re.compile(r"\b(?:NZD|HKD|SGD|CAD|AUD|JPY|CHF|BRL|XMR|LTC|BNB|SOL|DOGE|DAI|XRP|"
+                     r"crypto(?:currency)?|bitcoin|litecoin|ether(?:eum)?|stablecoins?|gift[ -]?cards?|"
+                     r"reward points?|(?:british )?pounds?|euros?|(?:nz|hk|australian|canadian) dollars?|"
+                     r"vouchers?|credits?)\b|\b(?:NZ|HK|CA|AU|A|C|S)\$|[€£¥]", re.I)
+PAYMENT_UNIT = re.compile(r"(?:\$|USD\s+)\s*[\d,.]+[ \t]+(?:in|via|as)\s+"
+                          r"(?!USD\b|US dollars?\b|cash\b|PayPal\b|bank transfer\b)", re.I)
+CODE = re.compile(r"(?:\$|USD\s+)\s*[\d,.]+[ \t]+(?:in[ \t]+)?([A-Z]{2,8})\b")
+AMBIGUOUS_CODE = re.compile(r"(?:\$|USD\s+)\s*[\d,.]+[ \t]+([a-z]{3})\b", re.I)
+
+
+def currency(text):
+    """The feed's bare dollar convention applies only without conflicting units."""
+    if NONCASH.search(text) or FOREIGN.search(text) or PAYMENT_UNIT.search(text):
+        return None
+    if any((a or b).upper() != "USD" for a, b in UNIT.findall(text)):
+        return None
+    if any(code.lower() not in {"usd", "for", "was", "not", "per", "and", "has", "can", "may", "via"}
+           for code in AMBIGUOUS_CODE.findall(text)):
+        return None
+    if any(code not in ("USD", "ON", "IF", "FOR", "IS", "NOT", "TO", "IN")
+           for code in CODE.findall(text)):
+        return None
+    return "USD" if verify.PRICE.search(text) else None
+
+
+SUFFIX = re.compile(r"(?<![\w$.,])(\d{1,6}(?:\.\d{1,2})?)\s+USD\b", re.I)
+MULTILINE = re.compile(r"(?im)^([ \t]*(?:bounty|reward|payout)\s*:[ \t]*)\r?\n[ \t]*(?=\$|USD |\d)")
+NEGATIVE = re.compile(r"\b(?:not (?:being )?paid|no longer funded|not a paid|no paid bounty)\b", re.I)
+ENDED = re.compile(r"\b(?:bounty|offer|reward)\s+(?:(?:has|is|was|been)\s+)*"
+                   r"(?:expired|withdrawn|cancelled|canceled|claimed|already paid)\b", re.I)
+CONDITIONAL = re.compile(r"\b(?:if funded|not yet funded|pending funding|subject to funding|"
+                         r"(?:may|might|could) (?:be paid|award|pay)|would pay|unfunded|not guaranteed|contingent on|"
+                         r"(?:if|once|when|pending|awaiting|depends? on|conditional on|subject to|unless)\b[^\n.!?]{0,70}"
+                         r"\b(?:donors?|funds|money|capital|funding|sponsorship|budget|financing|approval|sponsors?|grants?|funded))\b", re.I)
+SETTLED = re.compile(r"\b(?:(?:was|were|(?:has|have) (?:already )?been|already|previously)\s+paid\b"
+                     r"|(?:we|i|we have|i have)\s+paid\b|paid\s+(?:yesterday|out|last week|the contributor)"
+                     r"|(?:reward|bounty|payment)\b[^\n]{0,60}\b(?:settled|disbursed|paid in full)"
+                     r"|payout (?:sent|completed)|already (?:awarded|claimed)|no longer open)\b"
+                     r"|^\s*paid\s+\$\s*\d", re.I | re.M)
+NONCASH = re.compile(r"\b(?:USDC|USDT|BTC|ETH|CAD|AUD|GBP|INR|EUR|non[- ]cash|not cash)\b"
+                     r"|(?:\b(?:in|via|as|using|only)\s+|[:=]\s*)(?:(?:platform|store|service|cloud)\s+)?"
+                     r"(?:credits?|points?|tokens?|vouchers?|gift cards?)\b"
+                     r"|\b(?:credits?|points?|tokens?) only\b", re.I)
+DENIAL = re.compile(r"\b(?:not (?:being )?(?:offered|available|paying|a bounty|a reward|a paid task)"
+                    r"|not payable|no (?:cash|payout|reward)|won't pay|will not pay|cannot pay|never paid)\b", re.I)
+QUESTION = re.compile(r"^\s*(?:(?:hi|hello|hey|please)[, ]+)?(?:is|has|was|did|are|can|could|would|will|does|do|when|who)\b"
+                      r"[^.!?\n]*\?\s*$", re.I)
+
+
+def statements(body):
+    """Discard quoted examples and fenced blocks before interpreting commands or offers."""
+    fence = None
+    for line in body.splitlines():
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = None
+        elif stripped.startswith((chr(96) * 3, "~~~")):
+            fence = stripped[:3]
+        elif not stripped.startswith((">", '"', "“")):
+            yield line
+
+
+def normalize(record):
+    body = "\n".join(statements((record.get("body") or "").replace("**", "")))
+    body = MULTILINE.sub(r"\1 ", body)
+    return dict(record, body=SUFFIX.sub(r"USD \1", body))
+
+
+def trusted(record):
+    user = record.get("user") or {}
+    return bool(record.get("author_association") in verify.ROLE
+                and user.get("type") == "User" and user.get("login"))
+
+
+def normalize_comment(event):
+    if event["event"] != "commented":
+        return event
+    record = normalize(event)
+    # Preserve comment identity/counts, but never interpret an inquiry as a status update.
+    record["body"] = "\n".join(line for line in record["body"].splitlines()
+                               if not line.lstrip().startswith(">") and not QUESTION.fullmatch(line))
+    return record
+
+
+def checkpoint_comment(event):
+    """Keep identity and evidence, not entire discussions unrelated to an offer."""
+    body = event["body"]
+    markers = (verify.PAY, verify.STOP, verify.UNPAID, verify.RESTRICTED,
+               verify.PROPOSAL, NEGATIVE, ENDED, CONDITIONAL, NONCASH, DENIAL,
+               boards.TAKEN, SETTLED, REQUEST)
+    if "$" not in body and "/" not in body and "usd" not in body.lower() and not any(
+            marker.search(body) for marker in markers):
+        event["body"] = ""
+    return event
+
+
+def audit(item, events, complete, low, high):
+    item = normalize(item)
+    events = [normalize_comment(e) for e in events]
+    row = verify.audit(item, events, complete, low, high)
+    # Mark request language and units even beyond the audit's 240-character excerpt.
+    for record in [item, *events]:
+        if record is not item and record["event"] != "commented":
+            continue
+        text = record.get("title", "") + "\n" + record["body"]
+        if boards.TAKEN.search(text):
+            row["claim_seen"] = True
+        if (record is item or trusted(record)) and (NONCASH.search(text) or FOREIGN.search(text)):
+            row["uncertain_unit"] = True
+        if NEGATIVE.search(text) or DENIAL.search(text):
+            row["status"] = "check_negative_signal"
+        if ENDED.search(text) or SETTLED.search(text):
+            row["status"] = "expired_or_withdrawn" if trusted(record) else "unconfirmed_closeout"
+        elif CONDITIONAL.search(text):
+            row["status"] = "funding_uncertain"
+        request_title = REQUEST.search(record.get("title", ""))
+        for line in text.splitlines():
+            if not verify.PRICE.search(line) or line.lstrip().startswith(">"):
+                continue
+            if (record is item or trusted(record)) and currency(line) != "USD":
+                row["uncertain_unit"] = True
+            if verify.PAY.search(line) and (request_title or REQUEST.search(line)):
+                for entry in row["evidence"]:
+                    if entry["url"] == record.get("html_url") and entry["kind"] == "repo_role_amount":
+                        entry["kind"] = "mention_only"
+                        if row["status"] == "manual_review":
+                            row["status"] = "request_or_example"
+    if not row.get("uncertain_unit") and any(e["kind"] == "repo_role_amount" for e in row["evidence"]):
+        row["currency"] = "USD"
+    return row
