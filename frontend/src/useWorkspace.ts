@@ -56,6 +56,8 @@ export function stopReason(before: Results['coverage'], after: Results['coverage
   if (after.limited || after.failures.length) return 'Upstream limit or interruption'
   if (after.page !== before.page) return 'Page changed'
   if (after.complete || !after.incomplete) return 'No pending reviews'
+  if (!after.pending && after.retryable === 0) return 'Unresolved timelines excluded'
+  if (after.retryable && !after.pending) return pass >= maxPasses ? 'Pass limit reached' : ''
   if (after.verified <= before.verified && after.pending >= before.pending)
     return 'No further progress'
   return pass >= maxPasses ? 'Pass limit reached' : ''

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react'
 import { api, Failure } from './api'
 import { useStored, useWorkspace, maxPasses, type Workspace } from './useWorkspace'
-import { describe, external, when, label } from './model'
+import { describe, external, when, label, heldGroup, pageStatus } from './model'
 import { Cards, Evidence } from './Opportunities'
 import { Overview, Recent, Stats } from './Overview'
 import { Filters, SearchBox, Skills } from './Search'
@@ -62,7 +62,11 @@ function Discover({ w }: { w: Workspace }) {
   const c = w.results?.coverage
   const [reason, filter] = useState('')
   const held = w.results?.held ?? []
-  const reasons = [...new Set(held.map((r) => r.reason).filter((s): s is string => !!s))]
+  const [group, chooseGroup] = useState('')
+  const groups = [...new Set(held.map(heldGroup))]
+  const active = groups.find((g) => g === group)
+  const grouped = active ? held.filter((r) => heldGroup(r) === active) : held
+  const reasons = [...new Set(grouped.map((r) => r.reason).filter((s): s is string => !!s))]
   const selected = reasons.includes(reason) ? reason : ''
   const repos = new Map<string, number>()
   for (const r of [...(w.results?.opportunities ?? []), ...held]) {
@@ -111,30 +115,46 @@ function Discover({ w }: { w: Workspace }) {
           {!c.complete && (
             <Notice>
               Partial coverage · {c.pending} pending · {c.funnel.incomplete} incomplete.{' '}
-              {c.limited
-                ? 'GitHub rate limit reached.'
-                : 'Repeat this search to continue when possible.'}
+              {c.limited && 'GitHub rate limit reached.'}
             </Notice>
           )}
+          {!w.demo && <p>{pageStatus(c)}</p>}
           <Stats c={c} />
           <section className="panel stack">
             <div className="pair">
               <h3>Timeline review progress</h3>
               <small>
-                {c.verified} of {c.discovered} scanned
+                {c.verified} of {c.discovered - c.funnel.filtered} queued for timeline review
               </small>
             </div>
             <progress
               className="w-full accent-emerald-400"
               aria-label="Timeline reviews completed"
               value={c.verified}
-              max={c.discovered || 1}
+              max={c.discovered - c.funnel.filtered || 1}
             />
             <p>
               {c.funnel.filtered} filtered before review · {c.available} ranked ·{' '}
               {c.funnel.verified_held} reviewed and held. A complete timeline cannot confirm payment
               or personal eligibility.
             </p>
+            {!w.demo && (
+              <p>
+                Unpaid or irrelevant signals ·{' '}
+                {['unpaid_signal', 'skill_mismatch', 'source_language_only', 'report_or_promotion',
+                  'synthetic_or_decoy', 'proposal_or_claim', 'possible_repost']
+                  .reduce((total, key) => total + (c.rejected[key] ?? 0), 0)}
+              </p>
+            )}
+            {!w.demo && groups.length > 0 && (
+              <ul aria-label="Held issue breakdown">
+                {groups.map((g) => (
+                  <li key={g}>
+                    {g} · {held.filter((r) => heldGroup(r) === g).length}
+                  </li>
+                ))}
+              </ul>
+            )}
             {!!c.rejected.source_language_only && (
               <p>
                 {c.rejected.source_language_only} excluded because the selected language was the
@@ -151,7 +171,7 @@ function Discover({ w }: { w: Workspace }) {
             {!w.demo &&
               w.last &&
               typeof w.last !== 'string' &&
-              !!c.incomplete &&
+              !!(c.pending || (c.retryable ?? c.incomplete)) &&
               !c.limited &&
               !c.failures.length &&
               !w.busy &&
@@ -177,7 +197,7 @@ function Discover({ w }: { w: Workspace }) {
               onClick={() => void w.run(w.last)}
             >
               <RefreshCw />
-              Repeat search
+              {c.next_page ? 'Continue to page ' + c.next_page : 'Repeat search'}
             </button>
           </div>
           <div className="switch self-start">
@@ -194,12 +214,23 @@ function Discover({ w }: { w: Workspace }) {
                 unverified mentions. They are excluded from ranking.
               </p>
               <label>
+                Evidence group
+                <select value={active ?? ''} onChange={(e) => { chooseGroup(e.target.value); filter('') }}>
+                  <option value="">All held issues</option>
+                  {groups.map((g) => (
+                    <option key={g} value={g}>
+                      {g} ({held.filter((r) => heldGroup(r) === g).length})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
                 Rejection reason
                 <select value={selected} onChange={(e) => filter(e.target.value)}>
                   <option value="">All reasons</option>
                   {reasons.map((s) => (
                     <option key={s} value={s}>
-                      {label(s)} ({held.filter((r) => r.reason === s).length})
+                      {label(s)} ({grouped.filter((r) => r.reason === s).length})
                     </option>
                   ))}
                 </select>
@@ -209,7 +240,7 @@ function Discover({ w }: { w: Workspace }) {
             <p>
               {c.available
                 ? 'Ranked by skill fit, source evidence and activity. Confirm terms before contributing.'
-                : c.incomplete
+                : c.pending || (c.retryable ?? c.incomplete)
                   ? 'Reviews are still outstanding. Continue the same search when capacity allows.'
                   : held.length
                     ? 'Check Held for missing evidence, competition or filter mismatches.'
@@ -221,7 +252,7 @@ function Discover({ w }: { w: Workspace }) {
             rows={
               tab === 'Ranked'
                 ? w.results.opportunities
-                : held.filter((r) => !selected || r.reason === selected)
+                : grouped.filter((r) => !selected || r.reason === selected)
             }
             empty={tab === 'Ranked' ? 'No qualifying opportunities' : 'No held candidates returned'}
           />

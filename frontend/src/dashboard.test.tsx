@@ -138,6 +138,57 @@ async function discover(post: () => Promise<Response>) {
   await screen.findByText('Review completed')
   return view
 }
+it('reports retryable and terminal unresolved reviews separately', async () => {
+  const coverage = { ...partial.coverage, retryable: 1, terminal_incomplete: 0 }
+  await discover(async () => Response.json({ ...partial, coverage }))
+  expect(screen.getByText(/1 timeline can be retried/)).toBeVisible()
+})
+
+it('warns before advancing past exhausted evidence and disables auto-review', async () => {
+  const coverage = { ...partial.coverage, discovered: 1, pending: 0, incomplete: 1,
+    retryable: 0, terminal_incomplete: 1, next_page: 2,
+    funnel: { ...partial.coverage.funnel, pending: 0 } }
+  await discover(async () => Response.json({ ...partial, coverage }))
+  expect(screen.getByText(/1 unresolved timeline remains excluded/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: /Auto-review/ })).toBeNull()
+  expect(button('Continue to page 2')).toBeVisible()
+})
+
+it('distinguishes page completion from total coverage', async () => {
+  const coverage = {
+    ...partial.coverage, pending: 0, incomplete: 0, verified: 1, page_review_complete: true,
+    next_page: 2, page_limit: 2,
+    funnel: { filtered: 2, verified_held: 1, pending: 0, incomplete: 0, ranked: 0 },
+  }
+  await discover(async () => Response.json({ ...partial, coverage }))
+  expect(screen.getByRole('progressbar')).toHaveAttribute('max', '1')
+  expect(button('Continue to page 2')).toBeVisible()
+  expect(screen.getByText(/Page 1 · review complete/)).toHaveTextContent('Counts cover this page only')
+})
+
+it('separates possible leads from competitors without ranking either', async () => {
+  const lead = {
+    ...ranked, title: 'Unconfirmed amount', reward: null, currency: null, reward_source: null,
+    source_role: null, priority_score: null, breakdown: {}, reason: 'unclear_or_conflicting',
+    availability: 'insufficient_evidence',
+  }
+  const held = [lead, { ...lead, url: issue + '2', title: 'Already assigned',
+    reason: 'assigned', availability: 'assigned' }]
+  const coverage = {
+    ...partial.coverage, page: 2, page_limit: 2, discovered: 5, verified: 2,
+    funnel: { ...partial.coverage.funnel, verified_held: 2 },
+  }
+  const { user } = await discover(async () => Response.json({ ...partial, held, coverage }))
+  expect(screen.getByText(/beyond the configured page limit/)).toBeVisible()
+  await user.click(button('Held (2)'))
+  await user.selectOptions(screen.getByLabelText('Evidence group'), 'Potential leads requiring confirmation')
+  expect(screen.getByText('Unconfirmed amount')).toBeVisible()
+  expect(screen.queryByText('Already assigned')).toBeNull()
+  await user.selectOptions(screen.getByLabelText('Evidence group'), 'Unavailable or competing')
+  expect(screen.getByText('Already assigned')).toBeVisible()
+  expect(screen.queryByText('Unconfirmed amount')).toBeNull()
+})
+
 it('stops user-initiated review on a stall, without overlapping calls', async () => {
   const post = vi.fn(async () => Response.json(partial))
   const { user } = await discover(post)

@@ -290,6 +290,13 @@ export function Evidence({ w, r }: { w: Workspace; r: Row }) {
             <p>Amounts mentioned (units may vary) — {r.advertised_amounts.join(', ')}</p>
           )}
           {r.reason && <p>Held — {label(r.reason)}</p>}
+          {r.recovery && !w.demo && (
+            <p>
+              {r.recovery === 'retrying' || r.recovery === 'continuing'
+                ? 'Timeline review can continue on the next pass.'
+                : 'Timeline unresolved · ' + label(r.recovery) + '. Excluded until evidence is refreshed.'}
+            </p>
+          )}
           <p>Eligibility restrictions — {label(r.eligibility_restrictions)}</p>
           <p>
             Timeline — {r.coverage_complete ? 'Complete' : 'Incomplete'} ·{' '}

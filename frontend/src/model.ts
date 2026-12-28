@@ -201,12 +201,28 @@ export const row = z.object({
   risk_factors: strings,
   last_verified_at: date.nullable(),
   coverage_complete: z.boolean(),
+  recovery: z.enum(['retrying', 'continuing', 'excluded', 'page_limit', 'exhausted', 'conflict']).optional(),
   priority_score: count.max(100).nullable(),
   breakdown: counts,
   next_action: z.string(),
   reason: z.string().nullable(),
 })
 export type Row = z.infer<typeof row>
+
+export function heldGroup(r: Row) {
+  if (
+    ['assigned', 'claimed', 'proposal_pending', 'competing_pr', 'implementation_reported',
+      'withdrawn', 'expired', 'already_paid', 'eligibility_restricted'].includes(r.availability) ||
+    r.competition.open_prs.length || r.competition.active_claims || r.competition.assigned
+  ) return 'Unavailable or competing'
+  if (['unpaid_signal', 'check_negative_signal', 'proposal_or_claim', 'request_or_example', 'skill_mismatch'].includes(r.reason ?? '') ||
+      r.reward_review === 'non_cash' || r.reward_review === 'outside_range' ||
+      r.reward_review === 'unsupported_or_unclear_currency')
+    return 'Excluded or unsupported terms'
+  if (r.board_advertisement || r.advertised_amounts.length || r.reward)
+    return 'Potential leads requiring confirmation'
+  return 'No reward evidence yet'
+}
 export const coverage = z
   .object({
     funnel: z.object({
@@ -227,6 +243,11 @@ export const coverage = z
     complete: z.boolean(),
     page: count,
     more: z.boolean(),
+    page_review_complete: z.boolean().optional(),
+    retryable: count.optional(),
+    terminal_incomplete: count.optional(),
+    next_page: count.nullable().optional(),
+    page_limit: count.optional(),
     limited: z.boolean(),
     failures: strings,
     oldest_evidence: date,
@@ -240,6 +261,27 @@ export const coverage = z
       c.incomplete === c.pending + c.funnel.incomplete,
   )
 export type Coverage = z.infer<typeof coverage>
+
+export function pageStatus(c: Coverage) {
+  const status = (c.page_review_complete ?? !c.incomplete) ? 'review complete' : 'reviews outstanding'
+  let more = 'No further page reported.'
+  if (c.limited || c.failures.length) more = 'Search interrupted. Coverage is partial.'
+  else if (c.more && c.page_limit && c.page >= c.page_limit)
+    more = 'More results exist beyond the configured page limit.'
+  else if (c.next_page) more = 'Repeat the search for page ' + c.next_page + '.'
+  else if (c.more) more = 'More search results exist.'
+  const details = ['Page ' + c.page + ' · ' + status + '.']
+  if (c.retryable) {
+    details.push(c.retryable + (c.retryable === 1 ? ' timeline can' : ' timelines can') +
+      ' be retried on this page.')
+  }
+  if (c.terminal_incomplete) {
+    details.push(c.terminal_incomplete + (c.terminal_incomplete === 1
+      ? ' unresolved timeline remains excluded'
+      : ' unresolved timelines remain excluded') + ' from ranking until evidence is refreshed.')
+  }
+  return [...details, more, 'Counts cover this page only.'].join(' ')
+}
 export const results = z.object({
   opportunities: z.array(row),
   held: z.array(row),

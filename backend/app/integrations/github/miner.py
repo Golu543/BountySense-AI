@@ -14,8 +14,8 @@ from time import monotonic as scan_clock
 import httpx
 
 from . import availability, boards, offers, verify
-from ...services.opportunities import Profile, match, task_hits, language_roles
-from .storage import digest
+from ...services.opportunities import MODULE_PREFIX, Profile, match, task_hits, language_roles
+from .storage import Busy, digest
 from .quota import Budget, Limited, append_chunk, validate_size
 from ...services.miner_query import Filters, LANGUAGES
 from ...services.rank import evaluate
@@ -49,7 +49,11 @@ class Sample:
     limited: bool = False
     page: int = 1
     has_next: bool = False
+    next_page: int | None = None
+    page_limit: int = 1
     resumable: bool = False
+    retryable: int = 0
+    terminal_incomplete: int = 0
     oldest: float = field(default_factory=time.time)
     scanned: int = 0
     complete: int = 0
@@ -73,9 +77,11 @@ class Sample:
         """The oldest search or timeline page expired while the scan was running."""
         self.partial = True
         self.failures.add("expired evidence")
+        self.next_page = None
         self.board.clear()
         for entry in self.held:
             entry.pop("board_advertisement", None)
+        self.terminal_incomplete += self.complete
         self.incomplete += self.complete
         self.complete = 0
         self.rejected["expired_evidence"] += len(self.matches)
@@ -105,6 +111,53 @@ class Sample:
             del self.examples[2:]
 
 
+# Bound a single issue revision even if GitHub repeatedly returns a next link.
+MAX_TIMELINE_PAGES = 20
+MAX_REPLAYS = 2
+
+
+def timeline_step(item, cached_row, checkpoint, incoming, more):
+    """Resume pagination, or start a clean replay after an inconsistent last page."""
+    page, previous = checkpoint or (1, [])
+    retries = cached_row.get("replays", 0) if cached_row else 0
+    required = set(cached_row.get("previous_evidence", ())) if cached_row else set()
+    fresh = public_events(incoming)
+    try:
+        events = merge_events(previous if page > 1 else [], fresh)
+    except ValueError:
+        # An edited comment or contradictory PR state cannot form a complete view.
+        row = offers.audit(item, previous, False, 0, 100000)
+        row["recovery"] = "conflict"
+        return row, None, previous
+
+    consistent = (sum(e["event"] == "commented" for e in events) == item["comments"]
+                  and not any(e["event"] == "unknown_pr" for e in events))
+    # A replay may add missing events, but must not erase adverse evidence.
+    if required and not more:
+        consistent &= required.issubset(digest(e) for e in events)
+    row = offers.audit(item, events, not more and consistent, 0, 100000)
+    terminal = (row["status"] in ("expired_or_withdrawn", "check_negative_signal")
+                and not row.get("claim_seen"))
+    if row["timeline_complete"]:
+        return row, None, events
+    if terminal or (more and page >= MAX_TIMELINE_PAGES):
+        row["recovery"] = "excluded" if terminal else "page_limit"
+        return row, None, events
+    if more:
+        next_page = page + 1
+        row["recovery"] = "continuing"
+    elif retries < MAX_REPLAYS:
+        retries += 1
+        next_page = 1
+        required.update(digest(e) for e in events if e["event"] != "unknown_pr")
+        row["recovery"] = "retrying"
+    else:
+        row["recovery"] = "exhausted"
+        return row, None, events
+    row.update(replays=retries, previous_evidence=sorted(required))
+    return row, (next_page, events), events
+
+
 class GitHub:
     def __init__(self, transport=None, *, checks=CHECKS, pages=2, diversify=False,
                  store=None, ttl=None, token=None):
@@ -120,6 +173,7 @@ class GitHub:
             raise ValueError("Invalid GitHub budget")
         self.checks, self.pages, self.diversify = checks, pages, diversify
         self.cursors = OrderedDict()
+        self._scanning = asyncio.Lock()
         self.retry_budget = 0
         self.transport = transport
         self.cache = OrderedDict()
@@ -279,8 +333,11 @@ class GitHub:
                     error = exc
                     continue
                 result = items, more or data["total_count"] > 30 * sample.page, data["incomplete_results"]
-                self.save(key, result)
+                if not data["incomplete_results"]:
+                    self.save(key, result)
             items, more, incomplete = result
+            if incomplete:
+                sample.failures.add("incomplete GitHub search")
             sample.has_next |= more
             sample.partial |= more or incomplete or sample.page > 1
             streams.append(items)
@@ -292,9 +349,15 @@ class GitHub:
         return self.current(merged, sample)
 
     async def search(self, filters: Filters):
+        if self._scanning.locked():
+            raise Busy
+        async with self._scanning:
+            return await self._search(filters)
+
+    async def _search(self, filters):
         self.deadline = scan_clock() + SCAN_BUDGET
         with self.store.scan() if self.store else nullcontext():
-            cursor_key = "cursor101:" + digest((filters, self.diversify, self.pages))
+            cursor_key = "cursor1311:" + digest((filters, self.diversify, self.pages))
             if self.store:
                 self.cache.clear()
                 saved = self.store.get(cursor_key, self.ttl or TTL)
@@ -356,7 +419,7 @@ class GitHub:
         page, started, seen = self.cursors.get(filters, (1, time.time(), set()))
         if not 0 <= time.time() - started < (self.ttl or TTL):
             page, started, seen = 1, time.time(), set()
-        sample = Sample(page=page)
+        sample = Sample(page=page, page_limit=self.pages)
         error = None
         reviewed = 0
         board_candidates = []
@@ -378,7 +441,7 @@ class GitHub:
                 queue = candidates(items, filters, sample)
             # Keep a per-page turn across restarts. A long or failing first
             # timeline cannot spend every subsequent scan's entire budget.
-            turn = "turn101:" + digest((filters, sample.page))
+            turn = "turn1311:" + digest((filters, sample.page))
             if len(queue) > 1:
                 saved = self.cached(turn, Sample())
                 pivot = next((i for i, entry in enumerate(queue) if entry["id"] == saved), 0)
@@ -386,7 +449,7 @@ class GitHub:
             # Cached reviews cost no timeline slot. Round-robin only actual work.
             ready, waiting = [], {}
             for item in queue:
-                key = "issue101:" + digest((item["id"], revision(item)))
+                key = "issue1311:" + digest((item["id"], revision(item)))
                 cached = self.cached(key, sample)
                 entry = (item, key, cached)
                 if cached and not cached[1]:
@@ -407,13 +470,10 @@ class GitHub:
                         self.save(turn, work[(position + 1) % len(work)][0]["id"])
                     repo, number = verify.ISSUE.fullmatch(item["html_url"]).groups()
                     url = f"https://api.github.com/repos/{repo}/issues/{number}/timeline"
-                    page, previous = checkpoint or (1, [])
+                    page = checkpoint[0] if checkpoint else 1
                     try:
-                        events, more = await self.read(client, url, per_page=100, page=page)
-                        events = merge_events(previous, public_events(events))
-                        consistent = (sum(e["event"] == "commented" for e in events) == item["comments"]
-                                      and not any(e["event"] == "unknown_pr" for e in events))
-                        row = offers.audit(item, events, not more and consistent, 0, 100000)
+                        incoming, more = await self.read(client, url, per_page=100, page=page)
+                        row, checkpoint, events = timeline_step(item, row, checkpoint, incoming, more)
                     except Limited:
                         sample.partial = sample.limited = True
                         sample.pending += 1
@@ -425,14 +485,11 @@ class GitHub:
                         sample.failures.add(failure_reason(exc))
                         error = exc
                         continue
-                    terminal = (row["status"] in ("expired_or_withdrawn", "check_negative_signal")
-                                and not row.get("claim_seen"))
-                    if (row["timeline_complete"] or terminal) and not self.confirm_timeline(item, events):
+                    if (row["timeline_complete"] or row.get("recovery") == "excluded") and not self.confirm_timeline(item, events):
                         row["status"] = "conflicting_timeline"
                         sample.partial = True
                         sample.failures.add("conflicting timeline")
-                    checkpoint = (page + 1, events) if more and not terminal else None
-                    fetched = self.cache[key][0] if page > 1 else None
+                    fetched = self.cache[key][0] if cached else None
                     self.stats["verified"] += int(row["timeline_complete"])
                     self.stats["incomplete_pages"] += int(not row["timeline_complete"])
                     self.stats["timeline_pages"] += 1
@@ -442,6 +499,10 @@ class GitHub:
                     sample.failures.add("conflicting timeline")
                     sample.partial = True
                 sample.resumable |= bool(checkpoint)
+                if checkpoint:
+                    sample.retryable += 1
+                elif not row["timeline_complete"] or row["status"] == "conflicting_timeline":
+                    sample.terminal_incomplete += 1
                 verified = row["timeline_complete"] and row["status"] != "conflicting_timeline"
                 sample.complete += int(verified)
                 sample.partial |= not row["timeline_complete"]
@@ -449,6 +510,8 @@ class GitHub:
                     sample.incomplete += int(not verified)
                     result = availability.assess(item, checkpoint[1] if checkpoint else events, row,
                                                  profile, self.cache[key][0])
+                    if not verified:
+                        result["recovery"] = row.get("recovery", "conflict")
                     sample.classes[result["availability"]] += 1
                     if result["reason"]:
                         sample.rejected[result["reason"]] += 1
@@ -501,7 +564,8 @@ class GitHub:
         sample.partial |= bool(sample.pending)
         if sample.has_next and sample.page < self.pages and not (sample.pending or sample.resumable or sample.limited or sample.failures):
             seen = seen | {(item["id"], item["updated_at"]) for item in items}
-            self.cursors[filters] = sample.page + 1, started, seen
+            sample.next_page = sample.page + 1
+            self.cursors[filters] = sample.next_page, started, seen
             self.cursors.move_to_end(filters)
             if len(self.cursors) > 32:
                 self.cursors.popitem(last=False)
@@ -615,6 +679,8 @@ def candidates(items, filters, sample):
         languages = labels.intersection(LANGUAGES) | boards.task_languages(text)
         if MIRROR.search(text):
             sample.reject("possible_repost", item)
+        elif reason := noise(item, row, text):
+            sample.reject(reason, item)
         elif filters.language and (filters.language in language_roles(text)["related_skills"]
                                    or languages and filters.language not in languages):
             sample.reject("task_language_mismatch", item)
@@ -622,6 +688,11 @@ def candidates(items, filters, sample):
             sample.reject("ambiguous_reward_unit", item, row)
         elif row["status"] != "incomplete":
             sample.reject(row["status"], item)
+        elif (filters.language and filters.language in LANGUAGES
+              and (re.search(r"\b" + re.escape(filters.language) + r"\b", text, re.I)
+                   or any(MODULE_PREFIX.match(line) for line in text.replace("**", "").splitlines()))
+              and not task_hits(text, [filters.language])):
+            sample.reject("task_language_mismatch", item)
         elif filters.skill and not task_hits(text, [filters.skill]):
             sample.reject("skill_missing", item)
         elif filters.beginner and not labels.intersection(BEGINNER):
@@ -653,6 +724,27 @@ def legacy_events(events):
     return kept
 
 
+REPORT = re.compile(r"(?i)\b(?:daily (?:digest|report|roundup)|weekly (?:report|digest)|"
+                    r"resource suggestion|automated report|security advisory|bounty roundup)\b")
+DECOY = re.compile(r"(?i)\b(?:system-prompt-audit|decoy-bot-simulation|synthetic bounty fixture)\b")
+
+
+def noise(item, row, text):
+    """Skip identifiable noise, preserving possible maintainer follow-ups."""
+    if DECOY.search(text):
+        return "synthetic_or_decoy"
+    if row["reason"] == "unpaid_signal" or re.search(
+            r"(?im)^\s*bounty policy:\s*not funded\b", text.replace("**", "")):
+        return "unpaid_signal"
+    if not item["comments"] and not offers.trusted(item):
+        if row["reason"] == "proposal_or_claim" or re.search(
+                r"(?i)\b(?:consider (?:it )?for|requesting|proposing) (?:a |the )?.{0,30}bounty\b", text):
+            return "proposal_or_claim"
+    if REPORT.search(item["title"]) and not offers.trusted(item) and not item["comments"]:
+        return "report_or_promotion"
+    return None
+
+
 def profile_queue(items, profile, sample):
     eligible = []
     for item in items:
@@ -661,6 +753,8 @@ def profile_queue(items, profile, sample):
         text = item["title"] + "\n" + (item["body"] or "")
         if MIRROR.search(text) or row["reason"] in ("possible_repost", "not_open_issue"):
             sample.reject("possible_repost" if MIRROR.search(text) else row["reason"], item)
+        elif reason := noise(item, row, text):
+            sample.reject(reason, item)
         elif not hits:
             related = language_roles(text)["related_skills"]
             sample.reject("source_language_only" if set(related).intersection(profile.skills)
@@ -675,6 +769,8 @@ def profile_queue(items, profile, sample):
             sample.rejected["assigned"] += 1
         else:
             explicit = any(e["kind"] == "repo_role_amount" for e in row["evidence"])
-            eligible.append(((explicit, bool(row["evidence"]), len(hits), -item["comments"]),
+            plausible = not row.get("uncertain_unit") and not row.get("claim_seen")
+            eligible.append(((explicit and plausible, plausible, offers.trusted(item),
+                              bool(item["comments"]), bool(row["evidence"]), len(hits), -item["comments"]),
                              row["repo"].lower(), item))
     return interleave(eligible)

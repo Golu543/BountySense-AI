@@ -12,7 +12,7 @@ import {
   FlaskConical,
   ChevronRight,
 } from 'lucide-react'
-import { label, describe, when, sum, type Coverage } from './model'
+import { label, describe, when, sum, pageStatus, type Coverage } from './model'
 import type { Workspace } from './useWorkspace'
 import { Panel, Empty, Notice } from './ui'
 import { SearchBox } from './Search'
@@ -165,7 +165,7 @@ export function Overview({ w, demo }: { w: Workspace; demo: () => void }) {
       {c && !c.complete && (
         <Notice>
           Partial coverage · {c.pending} pending and {c.funnel.incomplete} incomplete. Verification
-          covers public activity only.
+          covers public activity only. {!w.demo && pageStatus(c)}
         </Notice>
       )}
       {snapshot && !matches && (

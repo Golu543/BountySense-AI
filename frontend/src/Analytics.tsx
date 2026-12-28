@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis, ResponsiveContainer } from 'recharts'
-import { sum, when } from './model'
+import { sum, when, pageStatus } from './model'
 import type { Workspace } from './useWorkspace'
 import { Panel, Empty, Heading } from './ui'
 import { Bars, CoverageRing } from './Overview'
@@ -117,7 +117,7 @@ export default function Analytics({ w }: { w: Workspace }) {
             </p>
             <p>
               {c.complete ? 'Sample complete' : 'Partial coverage'} · {c.pending} pending ·{' '}
-              {c.funnel.incomplete} incomplete
+              {c.funnel.incomplete} incomplete. {!w.demo && pageStatus(c)}
             </p>
             <p>
               {w.demo ? 'Synthetic demonstration' : 'Oldest evidence · ' + when(c.oldest_evidence)}

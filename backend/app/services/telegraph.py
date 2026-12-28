@@ -63,6 +63,10 @@ def render(sample: Sample) -> SearchAnswer:
     lines = [brief, f"Oldest data {sample.timestamp}. Page {sample.page}. Coverage: "
              f"{'partial' if sample.partial else 'sample only'}, {sample.scanned} unique issues, "
              f"{sample.complete} complete timeline checks, {sample.pending} pending."]
+    if sample.terminal_incomplete:
+        lines.append(f"{sample.terminal_incomplete} unresolved timelines excluded from ranking.")
+    if sample.retryable:
+        lines.append(f"{sample.retryable} timelines can be retried on this page.")
     if sample.limited:
         lines.append("GitHub quota or access interrupted the scan. Retry after cooldown.")
     if sample.failures:

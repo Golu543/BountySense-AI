@@ -6,6 +6,7 @@ from . import boards, verify
 REQUEST = re.compile(
     r"\b(?:(?:bounty|reward) request|request(?:ing|ed)? (?:a |an )?(?:\$|bounty|reward)|"
     r"requesting|seeking|looking for|please (?:add|fund)|"
+    r"paid (?:plans?|subscriptions?)|"
     r"wish(?:ing)? for|can anyone|would anyone|example|hypothetical)\b", re.I)
 UNIT = re.compile(
     r"(?:\$\s*|USD\s+)[\d,.]+\s*(?:\(([a-z]{2,10})\)|"
@@ -20,9 +21,71 @@ CODE = re.compile(r"(?:\$|USD\s+)\s*[\d,.]+[ \t]+(?:in[ \t]+)?([A-Z]{2,8})\b")
 AMBIGUOUS_CODE = re.compile(r"(?:\$|USD\s+)\s*[\d,.]+[ \t]+([a-z]{3})\b", re.I)
 
 
+# Distinguish how the contributor is paid from what the work implements.
+# Never infer a fixed sum from a rate, a benefit's retail value or a range.
+RANGE = re.compile(
+    r"(?:\d[\d,.]{0,15}\s*(?:to|or|[-\u2013\u2014])\s*|[-\u2212])(?:USD\s+|US\$|\$)\s*\d"
+    r"|(?:USD\s+|US\$|\$)\s*[\d,.]+\s*(?:to\b|or\b|[-\u2013\u2014])\s*\d", re.I)
+PERIOD = (r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|"
+          r"quarters?|years?|yrs?|annum|h|d|wk|mo|yr)")
+FREQUENCY = (r"(?:(?:(?:bi|semi)[- ]?)?(?:hourly|daily|weekly|monthly|quarterly|yearly|annually)"
+             r"|recurring|recurrent|fortnightly|annual|p\.?a\.?)")
+BENEFIT = (r"(?:discounts?|coupons?|promo(?:tional)?(?: codes?| benefits?| offers?)?|"
+           r"(?:gift|prepaid)[ -]?cards?|subscriptions?|merch(?:andise)?|swag|vouchers?|"
+           r"credits?|tokens?|points?|crypto(?:currency)?|store credit|equivalent)")
+TERMS = re.compile(
+    rf"(?:/|\bper[\s-]+)\s*\w+"
+    rf"|\b(?:an?|each|p\s*/|x\s*\d+)\s*{PERIOD}\b|\bevery\s+\w+"
+    rf"|\bfor\s+(?:\d+\s+)?(?:store\s+)?(?:tokens?|credits?|points?|coupons?)\b"
+    rf"|\b(?:{FREQUENCY}|{BENEFIT}|off|maximum|max)\b", re.I)
+SETTLEMENT = re.compile(
+    rf"\b(?:paid|payable|payment|payout|settlement|compensation|reward|bounty|rate|billed)"
+    rf"\s*(?:[:=-]\s*)?(?:(?:will be|is|in|as|via|only|with|using|a|an|store|platform|cloud)\s+){{0,5}}"
+    rf"(?:{BENEFIT}|{FREQUENCY}|every\s+\w+|per\s+{PERIOD})\b"
+    rf"|\b{FREQUENCY}\s+(?:rate|bounty|pay|reward|payment)\b", re.I)
+TASK = re.compile(r"\s+(?:for|to)\s+(?!\d|each\b|every\b|an?\s+(?:hour|day|week|month|year)\b)", re.I)
+MIXED = re.compile(
+    rf"(?:\+|\b(?:plus|or|and|paid in|payable in|worth of|redeemable for)\b)"
+    rf"\s*(?:(?:an?|the|\d+%?)\s+)?(?:{BENEFIT}|{FREQUENCY})\b", re.I)
+
+
+# Limit this exception to explicit engineering verbs followed by software
+# components. Never remove an amount, settlement clause or denomination.
+TECHNICAL_OBJECT = re.compile(
+    r"\b((?:for|to)\s+(?:fix(?:ing)?|implement(?:ing)?|add(?:ing)?|updat(?:e|ing))\s+"
+    r"(?:(?:a|the)\s+)?)(?:gift[ -]?cards?|credits?|crypto|(?:hourly|daily|weekly|monthly) rate|"
+    r"coupon and discount)(?=\s+(?:validation|counter|ui|logic|"
+    r"(?:price )?widget|parser|settings|dashboard|screen|component|tests?)\b)", re.I)
+
+
+def payment_context(text):
+    return TECHNICAL_OBJECT.sub(r"\1component", text)
+
+
+def unsupported_terms(text):
+    text = text.replace(chr(96), "").replace("**", "")
+    if RANGE.search(text) or SETTLEMENT.search(text) or MIXED.search(text):
+        return True
+    prices = verify.PRICE.finditer(text)
+    price = next(prices, None)
+    if price:
+        if next(prices, None):
+            return True
+        # Work descriptions such as "for fixing subscription settings" are
+        # outside the price phrase. Explicit settlement language still wins.
+        before = text[:price.start()].rstrip(" \t:-(")
+        after = text[price.end():].strip()
+        if re.search(rf"\b(?:{BENEFIT}|{FREQUENCY})$", before, re.I):
+            return True
+        if TERMS.search(TASK.split(" " + after, maxsplit=1)[0]):
+            return True
+    return False
+
+
 def currency(text):
     """The feed's bare dollar convention applies only without conflicting units."""
-    if NONCASH.search(text) or FOREIGN.search(text) or PAYMENT_UNIT.search(text):
+    text = payment_context(text)
+    if unsupported_terms(text) or NONCASH.search(text) or FOREIGN.search(text) or PAYMENT_UNIT.search(text):
         return None
     if any((a or b).upper() != "USD" for a, b in UNIT.findall(text)):
         return None
@@ -35,7 +98,7 @@ def currency(text):
     return "USD" if verify.PRICE.search(text) else None
 
 
-SUFFIX = re.compile(r"(?<![\w$.,])(\d{1,6}(?:\.\d{1,2})?)\s+USD\b", re.I)
+SUFFIX = re.compile(r"(?<![\w$.,])((?:\d{1,3},\d{3}|\d{1,6})(?:\.\d{1,2})?)[ \t]+USD\b", re.I)
 MULTILINE = re.compile(r"(?im)^([ \t]*(?:bounty|reward|payout)\s*:[ \t]*)\r?\n[ \t]*(?=\$|USD |\d)")
 NEGATIVE = re.compile(r"\b(?:not (?:being )?paid|no longer funded|not a paid|no paid bounty)\b", re.I)
 ENDED = re.compile(r"\b(?:bounty|offer|reward)\s+(?:(?:has|is|was|been)\s+)*"
@@ -76,7 +139,10 @@ def statements(body):
 def normalize(record):
     body = "\n".join(statements((record.get("body") or "").replace("**", "")))
     body = MULTILINE.sub(r"\1 ", body)
-    return dict(record, body=SUFFIX.sub(r"USD \1", body))
+    result = dict(record, body=SUFFIX.sub(r"USD \1", body))
+    if "title" in record:
+        result["title"] = SUFFIX.sub(r"USD \1", record["title"])
+    return result
 
 
 def trusted(record):
@@ -100,7 +166,7 @@ def checkpoint_comment(event):
     body = event["body"]
     markers = (verify.PAY, verify.STOP, verify.UNPAID, verify.RESTRICTED,
                verify.PROPOSAL, NEGATIVE, ENDED, CONDITIONAL, NONCASH, DENIAL,
-               boards.TAKEN, SETTLED, REQUEST)
+               boards.TAKEN, SETTLED, REQUEST, SETTLEMENT, MIXED)
     if "$" not in body and "/" not in body and "usd" not in body.lower() and not any(
             marker.search(body) for marker in markers):
         event["body"] = ""
@@ -108,9 +174,11 @@ def checkpoint_comment(event):
 
 
 def audit(item, events, complete, low, high):
+    title = item["title"]
     item = normalize(item)
     events = [normalize_comment(e) for e in events]
     row = verify.audit(item, events, complete, low, high)
+    row["title"] = title
     # Mark request language and units even beyond the audit's 240-character excerpt.
     for record in [item, *events]:
         if record is not item and record["event"] != "commented":
@@ -118,7 +186,10 @@ def audit(item, events, complete, low, high):
         text = record.get("title", "") + "\n" + record["body"]
         if boards.TAKEN.search(text):
             row["claim_seen"] = True
-        if (record is item or trusted(record)) and (NONCASH.search(text) or FOREIGN.search(text)):
+        context = payment_context(text)
+        if (record is item or trusted(record)) and (
+                NONCASH.search(context) or FOREIGN.search(context)
+                or SETTLEMENT.search(context) or MIXED.search(context)):
             row["uncertain_unit"] = True
         if NEGATIVE.search(text) or DENIAL.search(text):
             row["status"] = "check_negative_signal"
