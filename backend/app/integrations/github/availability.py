@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import re
 
-from . import boards, offers, verify
+from . import boards, offers, provenance, verify
 from .storage import digest
 from ...services.opportunities import match, score, timestamp, language_roles
 from ...services.rank import evaluate
@@ -38,7 +38,9 @@ EXPIRY = re.compile(r"(?i)\b(?:bounty|offer|reward|payout|deadline)\b[: ]*"
 REINSTATE = re.compile(r"(?i)^\s*(?:reinstated|renewed|restored)\s+(?:bounty|reward)\s+(?:US\$|\$|USD )[\d,.]+\s*$")
 SELF_CLAIM = re.compile(r"(?im)^\s*(?:/claim|/attempt|i (?:claim|am claiming)|claiming (?:this|the))\b(?![^\n]*\?)")
 IMPLEMENTED = re.compile(r"(?im)\b(?:i (?:have )?implemented|(?:work|task|feature) (?:is|was) (?:already )?implemented|implementation (?:is )?complete)\b")
-ACTIVITY = (EXPIRY, REINSTATE, DEADLINE, UNCERTAIN, CLAIM, RELEASE, PROPOSAL, WORK, INTEREST, RESTRICT, PAID, END, ASSIGNED, SELF_CLAIM, IMPLEMENTED)
+ACTIVITY = (provenance.ELIGIBILITY, provenance.OUTCOME, EXPIRY, REINSTATE, DEADLINE,
+            UNCERTAIN, CLAIM, RELEASE, PROPOSAL, WORK, INTEREST, RESTRICT, PAID, END,
+            ASSIGNED, SELF_CLAIM, IMPLEMENTED)
 
 
 def identity(login):
@@ -124,7 +126,7 @@ def activity(item, events, now):
         if citation(item, e):
             refs.add(e["html_url"])
         mentions = {identity(n) for n in re.findall(r"@([\w-]+)", text)}
-        if UNCERTAIN.search(text):
+        if UNCERTAIN.search(offers.approval_context(text)):
             blocked = "insufficient_evidence"
         if RELEASE.search(text):
             if bot:
@@ -222,11 +224,11 @@ def terms(item, events, row, now):
                         refs.add(e["html_url"])
             except ValueError:
                 statuses.add("insufficient_evidence")
-        if verify.RESTRICTED.search(text) or RESTRICT.search(text):
+        if verify.RESTRICTED.search(text) or RESTRICT.search(text) or provenance.restricted(text):
             status = "eligibility_restricted"
-        elif offers.CONDITIONAL.search(text):
+        elif offers.conditional(text):
             status = "conditional_reward"
-        elif UNCERTAIN.search(text):
+        elif UNCERTAIN.search(offers.approval_context(text)):
             status = "insufficient_evidence"
         elif PAID.search(text) or (offers.SETTLED.search(text) and not re.search(
                 r"already claimed|no longer open", text, re.I)):

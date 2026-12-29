@@ -14,7 +14,7 @@ from time import monotonic as scan_clock
 
 import httpx
 
-from . import availability, boards, offers, verify
+from . import availability, boards, offers, provenance, verify
 from ...services.opportunities import MODULE_PREFIX, Profile, match, task_hits, language_roles
 from .storage import Busy, digest
 from .quota import Budget, Limited, append_chunk, validate_size
@@ -502,6 +502,7 @@ class GitHub:
             items = [item for item in await self.discover(client, filters, sample)
                      if (item["id"], item["updated_at"]) not in seen]
             sample.scanned = len(items)
+            items = list(provenance.announcements(items, sample))
             profile = filters if isinstance(filters, Profile) else None
             if profile:
                 sample.limit = profile.limit
@@ -515,7 +516,7 @@ class GitHub:
             # New settlement markers retain comments formerly omitted from cache.
             ready, waiting = [], []
             for score, repo, item in queue:
-                key = "issue147:" + digest((item["id"], revision(item)))
+                key = "issue1411:" + digest((item["id"], revision(item)))
                 cached = self.cached(key, sample)
                 entry = (item, key, cached)
                 if cached and not cached[1]:
@@ -780,7 +781,7 @@ def candidates(items, filters, sample):
             sample.reject("task_language_mismatch", item)
         elif row.get("uncertain_unit"):
             sample.reject("ambiguous_reward_unit", item, row)
-        elif row["status"] != "incomplete":
+        elif row["status"] != "incomplete" and not row.get("provenance_hold"):
             sample.reject(row["status"], item)
         elif (filters.language and filters.language in LANGUAGES
               and (re.search(r"\b" + re.escape(filters.language) + r"\b", text, re.I)
@@ -833,6 +834,8 @@ AUTOMATION = re.compile(
 
 def noise(item, row, text):
     """Skip identifiable noise, preserving possible maintainer follow-ups."""
+    if row.get("provenance_hold") and (not item["comments"] or row["provenance_hold"] == "generated_or_syndicated"):
+        return row["provenance_hold"]
     if DECOY.search(text):
         return "synthetic_or_decoy"
     if row["reason"] == "unpaid_signal" or re.search(

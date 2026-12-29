@@ -1,7 +1,7 @@
 """Miner-only normalization. Keep the original audit and citation gates."""
 import re
 
-from . import boards, verify
+from . import boards, provenance, verify
 
 REQUEST = re.compile(
     r"\b(?:(?:bounty|reward) request|request(?:ing|ed)? (?:a |an )?(?:\$|bounty|reward)|"
@@ -45,7 +45,7 @@ BENEFIT = (rf"(?:{ALTERNATIVE}|discounts?|coupons?|promo(?:tional)?(?: codes?| b
            r"credits?|tokens?|points?|crypto(?:currency)?|store credit|equivalent)")
 TERMS = re.compile(
     rf"(?:/|\bper[\s-]+)\s*\w+"
-    rf"|\b(?:an?|each|p\s*/|x\s*\d+)\s*{PERIOD}\b|\bevery\s+\w+"
+    rf"|\b(?!and\b)(?:an?|each|p\s*/|x\s*\d+)\s*{PERIOD}\b|\bevery\s+\w+"
     rf"|\bfor\s+(?:\d+\s+)?(?:store\s+)?(?:tokens?|credits?|points?|coupons?)\b"
     rf"|\b(?:{FREQUENCY}|{BENEFIT}|off|maximum|max)\b", re.I)
 SETTLEMENT = re.compile(
@@ -205,12 +205,22 @@ def normalize_comment(event):
     return record
 
 
+def approval_context(text):
+    return provenance.APPROVAL.sub("code acceptance", text)
+
+
+def conditional(text):
+    # Code acceptance is distinct from sponsor approval or pending funding.
+    return CONDITIONAL.search(approval_context(text))
+
+
 def checkpoint_comment(event):
     """Keep identity and evidence, not entire discussions unrelated to an offer."""
     body = event["body"]
     markers = (verify.PAY, verify.STOP, verify.UNPAID, verify.RESTRICTED,
                verify.PROPOSAL, NEGATIVE, ENDED, CONDITIONAL, NONCASH, DENIAL,
-               boards.TAKEN, SETTLED, REQUEST, SETTLEMENT, MIXED, ALTERNATIVE_ONLY)
+               boards.TAKEN, SETTLED, REQUEST, SETTLEMENT, MIXED, ALTERNATIVE_ONLY,
+               provenance.REPORT, provenance.AWARD, provenance.COST, provenance.PRIZE, provenance.UNRELATED)
     if "$" not in body and "/" not in body and "usd" not in body.lower() and not any(
             marker.search(body) for marker in markers):
         event["body"] = ""
@@ -221,7 +231,10 @@ def audit(item, events, complete, low, high):
     title = item["title"]
     item = normalize(item)
     events = [normalize_comment(e) for e in events]
-    row = verify.audit(item, events, complete, low, high)
+    records = [item, *(e for e in events if e["event"] == "commented" and trusted(e))]
+    scoped, hold = provenance.scope(records)
+    row = verify.audit(scoped.get(id(item), item), [scoped.get(id(e), e) for e in events],
+                       complete, low, high)
     row["title"] = title
     # Mark request language and units even beyond the audit's 240-character excerpt.
     for record in [item, *events]:
@@ -239,9 +252,12 @@ def audit(item, events, complete, low, high):
             row["status"] = "check_negative_signal"
         if ENDED.search(text) or SETTLED.search(text):
             row["status"] = "expired_or_withdrawn" if trusted(record) else "unconfirmed_closeout"
-        elif CONDITIONAL.search(text):
+        elif conditional(text):
             row["status"] = "funding_uncertain"
         request_title = REQUEST.search(record.get("title", ""))
+        if id(record) in scoped:
+            copy = scoped[id(record)]
+            text = copy.get("title", "") + "\n" + copy["body"]
         for line in text.splitlines():
             if not verify.PRICE.search(line) or line.lstrip().startswith(">"):
                 continue
@@ -253,6 +269,12 @@ def audit(item, events, complete, low, high):
                         entry["kind"] = "mention_only"
                         if row["status"] == "manual_review":
                             row["status"] = "request_or_example"
+    if hold:
+        row["provenance_hold"] = hold
+        row["status"] = hold
+        for entry in row["evidence"]:
+            if entry["kind"] == "repo_role_amount":
+                entry["kind"] = "mention_only"
     if not row.get("uncertain_unit") and any(e["kind"] == "repo_role_amount" for e in row["evidence"]):
         row["currency"] = "USD"
     return row
