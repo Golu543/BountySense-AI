@@ -2,17 +2,17 @@
   "version": "1",
   "kind": "miner",
   "slug": "replace-with-unique-slug",
-  "name": "DRAFT - replace with operator identity",
+  "name": "BountySense AI",
   "protocol": "generic",
-  "description": "GitHub lead review, PyPI project metadata, Crossref titles and World Bank capitals. Limited topic coverage.",
-  "base_url": "https://replace-me.invalid",
+  "description": "GitHub lead review, Wikipedia introductions, PyPI metadata, Crossref titles and World Bank country records. Limited topic coverage.",
+  "base_url": "https://loving-magic-production.up.railway.app",
   "rate_limit_per_sec": 1,
   "endpoints": [
     {
       "path": "/search",
       "external_path": "/miner/v1/search",
       "method": "POST",
-      "description": "Find GitHub bounties or issues, look up a PyPI package or version, find papers on a topic, or ask for a country capital.",
+      "description": "Find GitHub bounties or issues, look up a PyPI package or version, find papers on a topic, look up a country record, or request an encyclopedia introduction.",
       "intents": ["WEB_SEARCH_GENERAL"],
       "params": {
         "body": {

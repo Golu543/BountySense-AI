@@ -1,4 +1,5 @@
 """Telegraph v3 fields and specialist response rendering."""
+import re
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,6 +11,15 @@ from .miner_query import parse
 class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     query: str = Field(min_length=1, max_length=400, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+
+def plain_brief(sentence):
+    # Generated templates only. Keep decimal version separators, reject markup
+    # and upstream punctuation that could introduce another sentence.
+    if (len(sentence) <= 80 and len(sentence.encode()) <= 256
+            and re.fullmatch(r"[A-Za-z0-9 +,'-]+(?:\.\d+)*\.", sentence, re.ASCII)):
+        return sentence
+    return "A matching public record was found."
 
 
 class SearchAnswer(BaseModel):
@@ -59,10 +69,17 @@ def render(sample: Sample) -> SearchAnswer:
             brief = (f"{competing} GitHub lead{'s' if competing != 1 else ''} held for manual review "
                      "due to competing PRs.")
         else:
-            brief = "No qualifying leads. Competition requires manual review."
+            brief = "No qualifying leads because competition requires manual review."
     lines = [brief, f"Oldest data {sample.timestamp}. Page {sample.page}. Coverage: "
              f"{'partial' if sample.partial else 'sample only'}, {sample.scanned} unique issues, "
              f"{sample.complete} complete timeline checks, {sample.pending} pending."]
+    if not count:
+        if sample.pending or sample.retryable:
+            lines.append("Retry the same search after cooldown to continue pending checks.")
+        elif sample.has_next:
+            lines.append("Check the next page in structured discovery for more candidates.")
+        elif not sample.limited and not sample.partial:
+            lines.append("Try a related skill or widen the reward range and review the exclusions.")
     if sample.terminal_incomplete:
         lines.append(f"{sample.terminal_incomplete} unresolved timelines excluded from ranking.")
     if sample.retryable:
@@ -109,4 +126,4 @@ def render(sample: Sample) -> SearchAnswer:
             lines.append(f"{cite(url)} excluded for {reason.replace('_', ' ')}{note}.")
     lines.append("Advertised amounts are repository-role statements only. No offer or payment confirmed. "
                  "Funding, eligibility and actual competition remain unverified.")
-    return SearchAnswer(answer="\n".join(lines), sources=sources, brief=brief)
+    return SearchAnswer(answer="\n".join(lines), sources=sources, brief=plain_brief(brief))

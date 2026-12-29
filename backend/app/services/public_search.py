@@ -13,7 +13,8 @@ from urllib.parse import quote
 import httpx
 
 from .miner_query import Unsupported, TARGET, parse
-from .telegraph import SearchAnswer
+from . import reference
+from .telegraph import SearchAnswer, plain_brief
 
 BANK = "https://api.worldbank.org/v2/country"
 PYPI = "https://pypi.org/pypi/"
@@ -48,7 +49,14 @@ def route(query):
                              r"(?:on|about) ([a-z][a-z0-9 -]{2,75})", text):
         if not re.search(r"\b(?:latest|recent|since|before|after|today|not|except|without|20\d\d)\b", match[1]):
             return Route("academic", match[1])
-    raise Unsupported("Supported: GitHub leads, PyPI packages, paper titles and country capitals.")
+    if match := re.fullmatch(r"(?:what is the )?income group of ([a-z][a-z '-]{1,55})", text):
+        return Route("income", match[1])
+    if match := re.fullmatch(r"what region is ([a-z][a-z '-]{1,55}) in", text):
+        return Route("region", match[1])
+    topic = reference.subject(" ".join(query.split()).rstrip("?.!"))
+    if topic:
+        return Route("reference", topic)
+    raise Unsupported("Try a public definition, biography, country, package, paper or GitHub search.")
 
 
 class Paused(Exception):
@@ -72,12 +80,18 @@ def normalize(name):
 
 def summarize(plan, data):
     topic = plan.topic
-    if plan.category == "country":
+    if plan.category == "reference":
+        return reference.introduction(topic, data, Missing, Unsupported)
+    if plan.category in ("country", "region", "income"):
         meta, rows = data
         if meta["pages"] != 1 or not isinstance(rows, list):
             raise ValueError
-        found = {(r["iso2Code"], r["capitalCity"]) for r in rows
-                 if r["region"]["id"] != "NA" and r["capitalCity"]
+        def field(row):
+            if plan.category == "country":
+                return row["capitalCity"]
+            return row["region" if plan.category == "region" else "incomeLevel"]["value"]
+        found = {(r["iso2Code"], field(r)) for r in rows
+                 if r["region"]["id"] != "NA" and field(r)
                  and topic in (r["name"].casefold(), r["iso2Code"].lower(), r["id"].lower())}
         if not found:
             raise Missing
@@ -86,7 +100,8 @@ def summarize(plan, data):
         code, capital = found.pop()
         if not re.fullmatch("[A-Z]{2}", code):
             raise ValueError
-        sentence = f"The World Bank lists {clean(capital)} as the capital of {topic.title()}."
+        label = {"country": "capital", "income": "income group", "region": "region"}[plan.category]
+        sentence = f"The World Bank lists {clean(capital)} as the {label} of {topic.title()}."
         return sentence, [f"{BANK}/{code}?format=json"], sentence
     if plan.category in ("technical", "current"):
         info = data["info"]
@@ -122,7 +137,7 @@ def summarize(plan, data):
     answer = "Crossref title matches (metadata only, findings not evaluated):\n"
     answer += "\n".join(f"[{i}] {title}" for i, (_, title) in enumerate(chosen, 1))
     return answer, ["https://doi.org/" + quote(doi, safe="/") for doi, _ in chosen], (
-        f"Crossref returned {len(chosen)} matching paper title(s) shown here.")
+        f"Crossref returned {len(chosen)} matching research records.")
 
 
 class PublicSearch:
@@ -135,7 +150,9 @@ class PublicSearch:
         topic = plan.topic
         if plan.category == "academic":
             url, params = WORKS, {"query.title": topic, "rows": 8, "select": "title,DOI,type"}
-        elif plan.category == "country":
+        elif plan.category == "reference":
+            url, params = reference.API, reference.parameters(topic)
+        elif plan.category in ("country", "region", "income"):
             url, params = BANK, {"format": "json", "per_page": 400}
         else:
             url, params = PYPI + normalize(topic) + "/json", {}
@@ -153,7 +170,9 @@ class PublicSearch:
             await asyncio.sleep(wait)
         self.next_read[host] = time.monotonic() + 1.1
         async with httpx.AsyncClient(transport=self.transport, timeout=20 if url == WORKS else 8,
-                                     headers={"User-Agent": "BountySense/0.7 (public metadata)"}) as client:
+                                     trust_env=False, follow_redirects=False,
+                                     headers={"User-Agent": "BountySenseAI/1.0 (https://github.com/Golu543/BountySense-AI)",
+                                              "Accept-Encoding": "identity"}) as client:
             async with client.stream("GET", url, params=params) as response:
                 if response.status_code in (403, 429) or "retry-after" in response.headers:
                     delay = response.headers.get("retry-after", "60")
@@ -170,16 +189,22 @@ class PublicSearch:
                 if response.status_code == 404:
                     raise Missing
                 response.raise_for_status()
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    raise ValueError
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(65536):
                     raw.extend(chunk)
                     if len(raw) > 4_000_000:
                         raise ValueError
-        text, urls, brief = summarize(plan, json.loads(raw))
+        data = json.loads(raw)
+        if plan.category == "reference" and isinstance(data, dict) and "error" in data:
+            if data["error"].get("code") in ("ratelimited", "maxlag"):
+                self.next_read[host] = time.monotonic() + 60
+                raise Paused(60)
+            raise ValueError
+        text, urls, brief = summarize(plan, data)
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if len(brief) > 80:
-            brief = "A matching public record was found."
-        answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=brief)
+        answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=plain_brief(brief))
         self.cache[key] = time.monotonic() + 120, answer
         self.cache.move_to_end(key)
         if len(self.cache) > 48:

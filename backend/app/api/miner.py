@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import time
+from threading import BoundedSemaphore
 from ipaddress import ip_address
 from uuid import uuid4
 
@@ -31,6 +32,8 @@ provider = BountyProvider(GitHub(
     token=os.getenv("GITHUB_TOKEN"),
     pages=int(os.getenv("BOUNTYSENSE_PAGES", "2")), diversify=True))
 public = PublicSearch()
+# No extra outbound concurrency. Allow two short waits for a public cache fill.
+public_waiters = BoundedSemaphore(2)
 
 
 @app.middleware("http")
@@ -88,13 +91,13 @@ async def ready():
     if all(waits):
         return failure(503, "cooldown", "GitHub requests paused.", min(waits))
     return {"status": "degraded" if any(waits) else "ready",
-            "providers": ["github", "crossref", "worldbank", "pypi"],
+            "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia"],
             "version": app.version}
 
 
 @app.post("/miner/v1/search", response_model=SearchAnswer)
 async def search(body: SearchRequest):
-    """Search GitHub leads, Crossref titles, World Bank capitals or PyPI metadata."""
+    """Search GitHub leads, Crossref titles, World Bank capitals PyPI metadata or encyclopedia introductions."""
     return await run_search(body)
 
 
@@ -106,16 +109,24 @@ async def opportunities(body: Profile):
 
 async def run_search(body):
     slot = advanced.base.slot
-    if not slot.acquire(blocking=False):
-        return failure(429, "busy", "Another scan is in progress.", 2)
-    github = False
+    acquired = github = False
     try:
         async with asyncio.timeout(DEADLINE):
-            if isinstance(body, Profile):
-                github = True
+            plan = None if isinstance(body, Profile) else route(body.query)
+            github = plan is None or plan.category in ("bounty", "developer")
+            acquired = slot.acquire(blocking=False)
+            if not acquired and not github and public_waiters.acquire(blocking=False):
+                try:
+                    until = time.monotonic() + 2
+                    while not acquired and time.monotonic() < until:
+                        await asyncio.sleep(0.025)
+                        acquired = slot.acquire(blocking=False)
+                finally:
+                    public_waiters.release()
+            if not acquired:
+                return failure(429, "busy", "Another scan is in progress.", 2)
+            if plan is None:
                 return report(await provider.github.search(body))
-            plan = route(body.query)
-            github = plan.category in ("bounty", "developer")
             if not github:
                 return await public.search(plan)
             return await provider.search(body.query)
@@ -139,4 +150,5 @@ async def run_search(body):
         return failure(502, "github_unavailable" if github else "source_unavailable",
                        "Source data unavailable or malformed.")
     finally:
-        slot.release()
+        if acquired:
+            slot.release()
