@@ -65,11 +65,11 @@ class Profile(BaseModel):
 
         def scoped(skill):
             if skill in (*LANGUAGES, "c++"):
-                return f"bounty in:title language:{skill}"
+                return f'bounty OR "USD" in:title language:{skill}'
             return f'label:bounty "{skill}" in:title,body'
 
         second = scoped(other) if other != anchor else (
-            scoped(anchor) if anchor in (*LANGUAGES, "c++") else f'bounty "{anchor}" in:title')
+            scoped(anchor) if anchor in (*LANGUAGES, "c++") else f'"{anchor}" "USD" in:title,body')
         terms = [f"label:bounty {target}" + ("" if target.startswith("language:") else " in:title,body"),
                  second]
         if len(skills) > 2:
@@ -132,7 +132,10 @@ EXCLUDED_FILE = re.compile(
 # abbreviations and Node.js, and retain punctuation immediately after links.
 BOUNDARY = re.compile(
     r";|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?]\s+"
-    r"|(?:[,:]\s+(?:but\s+)?|\s+and\s+)(?=(?:please\s+)?(?:implement|fix|add|build|write|update|create|support|port)\b)", re.I)
+    r"|(?:,\s*|\s+but\s+)(?=[\w.+#-]+ (?:is |are )?(?:not )?(?:required|preferred|needed|necessary)\b)"
+    r"|(?:,\s*|\s+but\s+)(?=(?:not|instead of|rather than)\b)"
+    r"|\s+(?=(?:instead of|rather than)\b)"
+    r"|(?:[,:]\s+(?:but\s+)?|\s+(?:but|and)\s+)(?=(?:please\s+)?(?:use|implement|fix|add|build|write|update|create|support|port)\b)", re.I)
 
 
 def task_text(text):
@@ -143,6 +146,7 @@ def task_text(text):
     for number, line in enumerate(lines):
         if line.lstrip().startswith((">", '"', "\u201c")):
             continue
+        line = re.sub(r"\bnot only\s+", "", line, flags=re.I)
         clauses = BOUNDARY.split(line)
         for index, clause in enumerate(clauses):
             if INCIDENTAL.search(clause):
@@ -154,6 +158,16 @@ def task_text(text):
                 if module and not EXCLUDED_FILE.search(clause) and not EXCLUDED_FILE.match(follow.strip()):
                     yield EXTENSIONS[module[1].lower()]
                 continue
+            # "Use X not Y" contrasts skills. Keep "X is not required" negative.
+            negative = re.search(r"\bnot\s+(?:required|necessary|needed|preferred|supported|wanted)\b"
+                                 r"(?:\s+for\s+(.+))?", clause, re.I)
+            if negative:
+                if negative[1] and re.search(r"\b(?:work|fix|task|implementation)\b", negative[1], re.I):
+                    yield negative[1]
+                continue
+            contrast = re.search(r"(\S+)\s+not\s+(.+)", clause, re.I)
+            if contrast and skill_hits(contrast[1], SKILLS) and skill_hits(contrast[2], SKILLS):
+                clause = clause[:contrast.end(1)]
             yield re.split(r"\s+without\s+", clause, maxsplit=1, flags=re.I)[0]
 
 
@@ -164,7 +178,7 @@ def task_hits(text, skills):
     relevant = []
     for clause in text.splitlines():
         if clause.lstrip().startswith((">", '"', "“")) or re.search(
-                r"\b(?:not|no|without|unrelated|irrelevant|ignore|keywords?|tags?|instead of)\b", clause, re.I):
+                r"\b(?:not|no|without|unrelated|irrelevant|ignore|keywords?|tags?|rather than|instead of)\b", clause, re.I):
             continue
         if len(skill_hits(clause, SKILLS)) > 5:
             continue

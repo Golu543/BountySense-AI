@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import zip_longest
 import json
+import logging
 import re
 import time
 from time import monotonic as scan_clock
@@ -26,6 +27,27 @@ CHECKS = 4
 SCAN_BUDGET = 32  # leave room for persistence and rendering before the API deadline
 UPSTREAM = (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError,
             RecursionError, IndexError)
+
+
+# Passive proof on a fresh, authorized request only. Unknown scopes or
+# malformed dates are inconclusive, never a reason to request more access.
+KNOWN_SCOPES = frozenset("repo public_repo repo:status repo_deployment repo:invite security_events "
+                         "user read:user user:email read:org workflow gist notifications "
+                         "read:packages read:project project".split())
+
+
+def authenticated(response):
+    if not response.is_success or "authorization" not in response.request.headers:
+        return False
+    expiry = response.headers.get("github-authentication-token-expiration")
+    if expiry is not None:
+        try:
+            stamp = datetime.strptime(expiry, "%Y-%m-%d %H:%M:%S UTC")
+        except ValueError:
+            return False
+        return stamp.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc)
+    scopes = response.headers.get("x-oauth-scopes", "").split(",")
+    return all(scope.strip() in KNOWN_SCOPES for scope in scopes)
 
 
 def failure_reason(exc):
@@ -116,7 +138,7 @@ MAX_TIMELINE_PAGES = 20
 MAX_REPLAYS = 2
 
 
-def timeline_step(item, cached_row, checkpoint, incoming, more):
+def timeline_step(item, cached_row, checkpoint, incoming, more, diagnostics=None):
     """Resume pagination, or start a clean replay after an inconsistent last page."""
     page, previous = checkpoint or (1, [])
     retries = cached_row.get("replays", 0) if cached_row else 0
@@ -130,11 +152,18 @@ def timeline_step(item, cached_row, checkpoint, incoming, more):
         row["recovery"] = "conflict"
         return row, None, previous
 
-    consistent = (sum(e["event"] == "commented" for e in events) == item["comments"]
-                  and not any(e["event"] == "unknown_pr" for e in events))
-    # A replay may add missing events, but must not erase adverse evidence.
-    if required and not more:
-        consistent &= required.issubset(digest(e) for e in events)
+    problems = []
+    if not more:
+        if sum(e["event"] == "commented" for e in events) != item["comments"]:
+            problems.append("comment_mismatch")
+        if any(e["event"] == "unknown_pr" for e in events):
+            problems.append("unknown_pr")
+        # A replay may add missing events, but must not erase adverse evidence.
+        if required and not required.issubset(digest(e) for e in events):
+            problems.append("missing_prior_evidence")
+        if diagnostics is not None:
+            diagnostics.update(problems)
+    consistent = not problems
     row = offers.audit(item, events, not more and consistent, 0, 100000)
     terminal = (row["status"] in ("expired_or_withdrawn", "check_negative_signal")
                 and not row.get("claim_seen"))
@@ -166,6 +195,8 @@ class GitHub:
         self.store, self.ttl, self.token = store, ttl, token
         self.quota = Budget(store)
         self.stats = Counter()
+        self.auth = "unverified" if token else "anonymous"
+        self.timeline = Counter()
         self.progress = {}
         self.latest = {}
         self.timelines = {}
@@ -268,6 +299,12 @@ class GitHub:
                 self.stats[resource + "_calls"] += 1
                 async with client.stream("GET", url, params=params,
                                          headers={"Accept-Encoding": "identity"}) as response:
+                    if self.token and response.status_code == 401:
+                        self.auth = "rejected"
+                    elif self.token and self.auth != "rejected" and authenticated(response):
+                        self.auth = "verified"
+                    if response.is_error:
+                        self.stats[f"http_{response.status_code}"] += 1
                     if response.status_code in (403, 429):
                         self.stats["denials"] += 1
                     self.quota.observe(resource, response)
@@ -282,6 +319,7 @@ class GitHub:
             except Limited:
                 self.stats["limited"] += 1
                 raise
+            self.stats["retries"] += 1
             self.retry_budget -= 1
             await asyncio.sleep(0.5)
 
@@ -302,7 +340,7 @@ class GitHub:
         if filters.beginner:
             terms.append('label:"good first issue"')
         elif self.diversify:
-            terms.append('reward no:assignee' if filters.skill else 'reward in:title no:assignee')
+            terms.append('reward "USD" no:assignee' if filters.skill else 'reward "USD" in:title,body no:assignee')
         return [f"is:issue is:open {term}{suffix}" for term in terms]
 
     async def streams(self, client, queries, sample):
@@ -352,12 +390,44 @@ class GitHub:
         if self._scanning.locked():
             raise Busy
         async with self._scanning:
-            return await self._search(filters)
+            before = self.stats.copy()
+            self.timeline.clear()
+            self.auth = "unverified" if self.token else "anonymous"
+            result = None
+            try:
+                result = await self._search(filters)
+                return result
+            except (TimeoutError, httpx.TimeoutException):
+                self.stats["scan_timeout"] += 1
+                raise
+            finally:
+                self.log_scan(before, result)
+
+    def log_scan(self, before, result):
+        # Only internal counters and bounded state. Never serialize upstream data,
+        # identifiers, query text, headers, exception messages or sample examples.
+        logger = logging.getLogger("uvicorn.error")
+        if not logger.isEnabledFor(logging.INFO):
+            return
+        try:
+            record = dict(token_configured=bool(self.token), auth=self.auth,
+                          checks=self.checks, seconds=SCAN_BUDGET, pages=self.pages,
+                          counters=self.stats - before, timeline=self.timeline,
+                          failed=result is None, quota=self.quota.status())
+            if result is not None:
+                record.update(complete=result.complete, pending=result.pending,
+                              retryable=result.retryable, terminal=result.terminal_incomplete,
+                              incomplete=result.retryable + result.terminal_incomplete, limited=result.limited,
+                              partial=result.partial, rejected=result.rejected)
+            logger.info("github_scan %s", json.dumps(record))
+        except Exception:
+            # A busy quota store must never replace the scan result or error.
+            logger.warning("github_scan diagnostics unavailable")
 
     async def _search(self, filters):
         self.deadline = scan_clock() + SCAN_BUDGET
         with self.store.scan() if self.store else nullcontext():
-            cursor_key = "cursor1311:" + digest((filters, self.diversify, self.pages))
+            cursor_key = "cursor145:" + digest((filters, self.diversify, self.pages))
             if self.store:
                 self.cache.clear()
                 saved = self.store.get(cursor_key, self.ttl or TTL)
@@ -441,23 +511,27 @@ class GitHub:
                 queue = candidates(items, filters, sample)
             # Keep a per-page turn across restarts. A long or failing first
             # timeline cannot spend every subsequent scan's entire budget.
-            turn = "turn1311:" + digest((filters, sample.page))
-            if len(queue) > 1:
-                saved = self.cached(turn, Sample())
-                pivot = next((i for i, entry in enumerate(queue) if entry["id"] == saved), 0)
-                queue = queue[pivot:] + queue[:pivot]
-            # Cached reviews cost no timeline slot. Round-robin only actual work.
-            ready, waiting = [], {}
-            for item in queue:
-                key = "issue1311:" + digest((item["id"], revision(item)))
+            turn = "turn145:" + digest((filters, sample.page))
+            # New settlement markers retain comments formerly omitted from cache.
+            ready, waiting = [], []
+            for score, repo, item in queue:
+                key = "issue147:" + digest((item["id"], revision(item)))
                 cached = self.cached(key, sample)
                 entry = (item, key, cached)
                 if cached and not cached[1]:
+                    # Keep the original evidence timestamp and revision protections.
+                    # Re-evaluate completed cached evidence under current payment rules.
+                    row, _, events = cached
+                    if row["timeline_complete"] and row["status"] != "conflicting_timeline":
+                        entry = (item, key, (offers.audit(item, events, True, 0, 100000), None, events))
                     ready.append(entry)
                 else:
-                    repo = verify.ISSUE.fullmatch(item["html_url"])[1].casefold()
-                    waiting.setdefault(repo, []).append(entry)
-            work = [e for group in zip_longest(*waiting.values()) for e in group if e]
+                    waiting.append((score, repo, entry))
+            work = interleave(waiting)
+            if len(work) > 1:
+                saved = self.cached(turn, Sample())
+                pivot = next((i for i, entry in enumerate(work) if entry[0]["id"] == saved), 0)
+                work = work[pivot:] + work[:pivot]
             budget = self.checks
             for position, (item, key, cached) in enumerate(work + ready):
                 row, checkpoint, events = cached or (None, None, [])
@@ -472,20 +546,27 @@ class GitHub:
                     url = f"https://api.github.com/repos/{repo}/issues/{number}/timeline"
                     page = checkpoint[0] if checkpoint else 1
                     try:
+                        self.stats["checks_used"] += 1
                         incoming, more = await self.read(client, url, per_page=100, page=page)
-                        row, checkpoint, events = timeline_step(item, row, checkpoint, incoming, more)
+                        row, checkpoint, events = timeline_step(
+                            item, row, checkpoint, incoming, more, self.timeline)
+                        self.timeline[row.get("recovery", "complete")] += 1
                     except Limited:
+                        self.timeline["limited"] += 1
                         sample.partial = sample.limited = True
                         sample.pending += 1
                         budget = 0
                         continue
                     except UPSTREAM as exc:
+                        category = failure_reason(exc) if isinstance(exc, httpx.HTTPError) else "invalid_response"
+                        self.timeline[category] += 1
                         sample.partial = True
                         sample.pending += 1
                         sample.failures.add(failure_reason(exc))
                         error = exc
                         continue
                     if (row["timeline_complete"] or row.get("recovery") == "excluded") and not self.confirm_timeline(item, events):
+                        self.timeline["revision_conflict"] += 1
                         row["status"] = "conflicting_timeline"
                         sample.partial = True
                         sample.failures.add("conflicting timeline")
@@ -669,6 +750,19 @@ def public_events(events):
     return retained
 
 
+def priority_offer(item, row, filters):
+    """Order the queue only. A complete timeline is still required for ranking."""
+    if (not offers.trusted(item) or row["status"] != "incomplete"
+            or row.get("uncertain_unit") or row.get("claim_seen")):
+        return False
+    amounts = {Decimal(a) for entry in row["evidence"] if entry["kind"] == "repo_role_amount"
+               for a in entry["amounts"]}
+    if len(amounts) != 1 or not filters.minimum <= next(iter(amounts)) <= filters.maximum:
+        return False
+    restriction, _ = availability.terms(item, [], row, datetime.now(timezone.utc))
+    return not restriction
+
+
 def candidates(items, filters, sample):
     # Interleave repositories, prioritizing explicit repository statements.
     eligible = []
@@ -698,17 +792,19 @@ def candidates(items, filters, sample):
         elif filters.beginner and not labels.intersection(BEGINNER):
             sample.reject("beginner_label_missing", item)
         else:
-            strong = any(e["kind"] == "repo_role_amount" for e in row["evidence"])
+            strong = priority_offer(item, row, filters)
             score = (strong, item["comments"] < 100, bool(row["evidence"]), -item["comments"])
             eligible.append((score, row["repo"].lower(), item))
-    return interleave(eligible)
+    return eligible
 
 
 def interleave(eligible):
-    groups = {}
-    for _, repo, item in sorted(eligible, key=lambda entry: entry[0], reverse=True):
-        groups.setdefault(repo, []).append(item)
-    return [item for group in zip_longest(*groups.values()) for item in group if item]
+    """Round-robin repositories separately within each evidence tier."""
+    tiers = {}
+    for score, repo, entry in sorted(eligible, key=lambda e: e[0], reverse=True):
+        tiers.setdefault(score[0], {}).setdefault(repo, []).append(entry)
+    return [entry for groups in tiers.values()
+            for batch in zip_longest(*groups.values()) for entry in batch if entry]
 
 
 def legacy_events(events):
@@ -729,6 +825,12 @@ REPORT = re.compile(r"(?i)\b(?:daily (?:digest|report|roundup)|weekly (?:report|
 DECOY = re.compile(r"(?i)\b(?:system-prompt-audit|decoy-bot-simulation|synthetic bounty fixture)\b")
 
 
+AUTOMATION = re.compile(
+    r"(?i)^\s*(?:\[renovate\]\s*)?(?:(?:weekly |daily )?dependency (?:dashboard|report)|"
+    r"automated report|(?:weekly|daily) (?:digest|report|roundup))"
+    r"(?:\s*[-:]\s*\d{4}-\d\d-\d\d)?\s*$")
+
+
 def noise(item, row, text):
     """Skip identifiable noise, preserving possible maintainer follow-ups."""
     if DECOY.search(text):
@@ -740,13 +842,19 @@ def noise(item, row, text):
         if row["reason"] == "proposal_or_claim" or re.search(
                 r"(?i)\b(?:consider (?:it )?for|requesting|proposing) (?:a |the )?.{0,30}bounty\b", text):
             return "proposal_or_claim"
-    if REPORT.search(item["title"]) and not offers.trusted(item) and not item["comments"]:
+    signal = row["evidence"] or verify.PRICE.search(text) or any(
+        label["name"].lower() in {"bounty", "reward"} for label in item["labels"])
+    if (not signal and AUTOMATION.search(item["title"])
+            and (item["user"]["type"] == "Bot" or not item["comments"])):
+        return "report_or_promotion"
+    if not signal and REPORT.search(item["title"]) and not offers.trusted(item) and not item["comments"]:
         return "report_or_promotion"
     return None
 
 
 def profile_queue(items, profile, sample):
     eligible = []
+    bounds = profile.bounds()
     for item in items:
         hits, difficulty = match(item, profile)
         row = offers.audit(item, [], False, 0, 100000)
@@ -768,9 +876,9 @@ def profile_queue(items, profile, sample):
             sample.classes["assigned"] += 1
             sample.rejected["assigned"] += 1
         else:
-            explicit = any(e["kind"] == "repo_role_amount" for e in row["evidence"])
+            explicit = priority_offer(item, row, bounds)
             plausible = not row.get("uncertain_unit") and not row.get("claim_seen")
-            eligible.append(((explicit and plausible, plausible, offers.trusted(item),
+            eligible.append(((explicit, plausible, offers.trusted(item),
                               bool(item["comments"]), bool(row["evidence"]), len(hits), -item["comments"]),
                              row["repo"].lower(), item))
-    return interleave(eligible)
+    return eligible

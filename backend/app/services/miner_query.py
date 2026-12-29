@@ -32,6 +32,11 @@ def parse(query: str) -> Filters:
     intro = re.fullmatch(r"i know ([\w.+]+) and ([\w.+]+)\.\s*find suitable (bounties|issues|tasks)[.!]?", text)
     if intro:
         text = " ".join(intro.groups())
+    text = re.sub(r"\band (?=(?:with )?fixed(?:[ -]price)? rewards?\b)", "", text)
+    text = re.sub(r"\b(?:with )?fixed(?:[ -]price)? rewards?\b", "", text)
+    text = re.sub(r"\bfixed(?:[ -]price)? (?=(?:[\w.+-]+ )?bount(?:y|ies)\b)", "", text)
+    text = " ".join(text.split())
+    text = re.sub(r"(?<=\S) and (?=low[ -]competition\b|beginner\b|good first\b)", " ", text)
     text = re.sub(r"\b(?:with )?rewards? (?=above|over|more than|at least|below|under|less than|at most|between)", "", text)
     if re.search(r"\b(?:not|except|excluding|without|or)\b", text):
         raise Unsupported("Use positive constraints only.")

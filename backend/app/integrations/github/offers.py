@@ -30,7 +30,17 @@ PERIOD = (r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?|month
           r"quarters?|years?|yrs?|annum|h|d|wk|mo|yr)")
 FREQUENCY = (r"(?:(?:(?:bi|semi)[- ]?)?(?:hourly|daily|weekly|monthly|quarterly|yearly|annually)"
              r"|recurring|recurrent|fortnightly|annual|p\.?a\.?)")
-BENEFIT = (r"(?:discounts?|coupons?|promo(?:tional)?(?: codes?| benefits?| offers?)?|"
+ALTERNATIVE = (r"(?:shares?|equity|(?:company |restricted )?stock(?: options?)?|"
+               r"(?:virtual|digital|in[- ]game) currenc(?:y|ies)|(?:loyalty|airline|reward) miles|"
+               r"(?:expense )?reimbursements?|profit[- ]sharing|royalties|revenue share|barter)")
+ALTERNATIVE_ONLY = re.compile(
+    rf"\b{ALTERNATIVE}(?:[- ]based (?:pay|compensation|reward)|\s+(?:only|instead of (?:cash|USD)|as (?:payment|compensation)))\b"
+    rf"|\b(?:receive|paid|payable|payment|settlement|compensation|payout|reward|bounty)"
+    rf"[ \t:=_-]+(?:\d{{1,3}}(?:\.\d+)?%\s*)?{ALTERNATIVE}\b"
+    rf"|\b(?:paid|pay|compensate|settle|receive|payout|payment|settlement|compensation)"
+    rf"[^.!?\n]{{0,48}}?\b(?:in|via|with|as|by|using)\s+(?:our |company )?{ALTERNATIVE}\b"
+    rf"|\b(?:expenses? only|reimbursement for expenses?)\b", re.I)
+BENEFIT = (rf"(?:{ALTERNATIVE}|discounts?|coupons?|promo(?:tional)?(?: codes?| benefits?| offers?)?|"
            r"(?:gift|prepaid)[ -]?cards?|subscriptions?|merch(?:andise)?|swag|vouchers?|"
            r"credits?|tokens?|points?|crypto(?:currency)?|store credit|equivalent)")
 TERMS = re.compile(
@@ -40,7 +50,7 @@ TERMS = re.compile(
     rf"|\b(?:{FREQUENCY}|{BENEFIT}|off|maximum|max)\b", re.I)
 SETTLEMENT = re.compile(
     rf"\b(?:paid|payable|payment|payout|settlement|compensation|reward|bounty|rate|billed)"
-    rf"\s*(?:[:=-]\s*)?(?:(?:will be|is|in|as|via|only|with|using|a|an|store|platform|cloud)\s+){{0,5}}"
+    rf"\s*(?:[:=-]\s*)?(?:(?:will be|is|in|as|by|via|only|with|using|a|an|store|platform|cloud)\s+){{0,5}}"
     rf"(?:{BENEFIT}|{FREQUENCY}|every\s+\w+|per\s+{PERIOD})\b"
     rf"|\b{FREQUENCY}\s+(?:rate|bounty|pay|reward|payment)\b", re.I)
 TASK = re.compile(r"\s+(?:for|to)\s+(?!\d|each\b|every\b|an?\s+(?:hour|day|week|month|year)\b)", re.I)
@@ -58,7 +68,41 @@ TECHNICAL_OBJECT = re.compile(
     r"(?:price )?widget|parser|settings|dashboard|screen|component|tests?)\b)", re.I)
 
 
+# Mask only explicit software objects, leaving settlement terms intact.
+CREDIT_WORK = re.compile(
+    r"\b((?:fix(?:ing)?|implement(?:ing)?|add(?:ing)?|updat(?:e|ing)|repair(?:ing)?|test(?:ing)?)"
+    r"[ \t]+(?:support for )?(?:(?:the|a) )?)credit[ -](?:card|balance)[ \t]+"
+    r"(?:processing|processor|authorization|authorisation|handling|integration|logic|validation|fields?|forms?|input|parser|ui|component|settings|tokenization|counter)\b",
+    re.I)
+
+NON_STATUS = re.compile(
+    r"\b(?:rights reserved|reserved (?:keywords?|words?|names?|namespaces?|identifiers?|characters?|ports?|bytes?|bits?|memory|fields?)"
+    r"|(?:time|steps?|actions?|snapshots?) taken"
+    r"|(?:variable|value|property|field|pointer|index) (?:(?:is|was|has been) )?assigned to"
+    r"|(?:(?:not|never|isn't|hasn't) (?:yet |currently |been )*|(?:no one|nobody) (?:has )?)"
+    r"(?:assigned|reassigned|reserved|claimed|taken))\b", re.I)
+
+
+# A negated verb can govern a positive second target ("not to A but to B").
+# Retain the status in ambiguous transfers. A denial never releases an earlier claim.
+TRANSFER = re.compile(
+    r"^[^.!?\n]{0,100}?(?:\b(?:but|instead|rather|except|however|now|actually)\b"
+    r"|[,;]\s*(?:only\s+)?(?:to\b|by\b|for\b|@|[\w-]+\s+(?:has it|owns it|took it)\b))", re.I)
+
+
+def status_text(text):
+    def mask(match):
+        phrase = match[0]
+        if (re.search(r"\b(?:assigned|reassigned|reserved|claimed|taken)$", phrase, re.I)
+                and not phrase.lower().startswith(("rights ", "time ", "step", "action", "snapshot"))
+                and TRANSFER.match(text[match.end():match.end() + 120])):
+            return phrase
+        return " "
+    return NON_STATUS.sub(mask, text)
+
+
 def payment_context(text):
+    text = CREDIT_WORK.sub(r"\1component", text)
     return TECHNICAL_OBJECT.sub(r"\1component", text)
 
 
@@ -166,7 +210,7 @@ def checkpoint_comment(event):
     body = event["body"]
     markers = (verify.PAY, verify.STOP, verify.UNPAID, verify.RESTRICTED,
                verify.PROPOSAL, NEGATIVE, ENDED, CONDITIONAL, NONCASH, DENIAL,
-               boards.TAKEN, SETTLED, REQUEST, SETTLEMENT, MIXED)
+               boards.TAKEN, SETTLED, REQUEST, SETTLEMENT, MIXED, ALTERNATIVE_ONLY)
     if "$" not in body and "/" not in body and "usd" not in body.lower() and not any(
             marker.search(body) for marker in markers):
         event["body"] = ""
@@ -184,12 +228,12 @@ def audit(item, events, complete, low, high):
         if record is not item and record["event"] != "commented":
             continue
         text = record.get("title", "") + "\n" + record["body"]
-        if boards.TAKEN.search(text):
+        if boards.TAKEN.search(status_text(text)):
             row["claim_seen"] = True
         context = payment_context(text)
         if (record is item or trusted(record)) and (
                 NONCASH.search(context) or FOREIGN.search(context)
-                or SETTLEMENT.search(context) or MIXED.search(context)):
+                or SETTLEMENT.search(context) or MIXED.search(context) or ALTERNATIVE_ONLY.search(context)):
             row["uncertain_unit"] = True
         if NEGATIVE.search(text) or DENIAL.search(text):
             row["status"] = "check_negative_signal"

@@ -27,7 +27,7 @@ PAID = re.compile(r"(?i)\b(?:bounty|reward)\s+(?:(?:of )?\$[\d,.]+ )?(?:paid|awa
                   r"\b(?:was|already|previously|has been) awarded\b|\b(?:we|i) (?:have )?sent\b"
                   r"[^\n]{0,80}\b(?:bounty|reward|payment|payout)\b|\b(?:payment sent|has been paid|paid to @)")
 END = re.compile(r"(?i)\b(?:withdrawn|cancelled|canceled|no longer available|no longer funded)\b")
-ASSIGNED = re.compile(r"(?i)\b(?:assigned to|(?:task|issue|bounty) (?:has |been |is |was |already )*assigned)\b")
+ASSIGNED = re.compile(r"(?i)\b(?:reassigned|assigned(?=\s*:\s*@)|assigned to|(?:task|ticket|issue|bounty) (?:has |been |is |was |already )*assigned)\b")
 UNCERTAIN = re.compile(r"(?i)\b(?:not (?:yet )?(?:paid|confirmed|funded|claimed)|"
                        r"historical (?:reward|bounty)|not (?:awarded|sent|transferred)|no longer open|not (?:a )?cash|may pay|if approved|tentative|"
                        r"pending approval|at our discretion|not guaranteed)\b")
@@ -71,7 +71,7 @@ def activity(item, events, now):
             proposals.add(owner)
         if IMPLEMENTED.search(opening) or re.search(r"(?im)^i(?: am|'m) (?:working on|implementing)\b", opening):
             work.add(owner)
-        if offers.trusted(item) and ASSIGNED.search(opening):
+        if offers.trusted(item) and ASSIGNED.search(offers.status_text(opening)):
             declared.add(None)
         if offers.trusted(item):
             for name in re.findall(r"(?im)^\s*claim (?:confirmed|accepted|approved) (?:for )?@([\w-]+)[.! ]*$", opening):
@@ -113,7 +113,7 @@ def activity(item, events, now):
             continue
         if kind != "commented":
             continue
-        text = offers.normalize_comment(e)["body"]
+        text = offers.status_text(offers.normalize_comment(e)["body"])
         actor = e.get("actor_key") or ("unknown", e["id"])
         trusted = offers.trusted(e) and citation(item, e)
         bot = e["user"]["type"] == "Bot"
@@ -161,7 +161,7 @@ def activity(item, events, now):
                 declared.update(mentions or {None})
             else:
                 blocked = "insufficient_evidence"
-        if (CLAIM.search(text) or SELF_CLAIM.search(text)) and not re.search(r"\bnot (?:been )?claimed\b", text, re.I):
+        if CLAIM.search(text) or SELF_CLAIM.search(text):
             if bot:
                 risks.add("bot claim unconfirmed")
                 blocked = "insufficient_evidence"
@@ -212,7 +212,7 @@ def terms(item, events, row, now):
         record = offers.normalize(e) if e is item else offers.normalize_comment(e)
         text = record.get("title", "") + "\n" + record["body"]
         trusted = offers.trusted(e) and (e is item or citation(item, e))
-        text = re.sub(r"\b(?:has )?not (?:been )?claimed\b", "", RELEASE.sub("", text), flags=re.I)
+        text = offers.status_text(RELEASE.sub("", text))
         status = None
         for date in DEADLINE.findall(text):
             try:
