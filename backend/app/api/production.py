@@ -19,6 +19,8 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from . import advanced, miner
+from .. import container_start
+from ..integrations.github.storage import validate_existing
 
 DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 PAGES = ("/", "/discover", "/saved", "/history", "/analytics", "/evidence", "/settings")
@@ -203,7 +205,32 @@ def create_app(dist=DIST):
     return app
 
 
+def check_storage(store):
+    # Run only as the application user. Fail before binding a port.
+    try:
+        if container_start.persistent_path(store.path):
+            container_start.prepare_volume()
+        existing = store.path.exists()
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            path = Path(str(store.path) + suffix)
+            if path.is_symlink() or (path.exists() and (
+                    not existing or not path.is_file() or path.stat().st_nlink != 1 or not os.access(path, os.W_OK))):
+                raise PermissionError
+        if existing:
+            validate_existing(store)
+        with store.transaction() as db:
+            if not os.access(store.path.parent, os.W_OK | os.X_OK):
+                raise PermissionError
+            # Force SQLite to exercise a write transaction without changing any records.
+            db.execute("UPDATE lease SET until=until WHERE 0")
+    except (OSError, sqlite3.Error):
+        raise SystemExit("SQLite storage unavailable or incompatible") from None
+
+
 def main():
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        raise SystemExit("Refusing to serve as root")
+    check_storage(miner.provider.github.store)
     # The launcher deliberately ignores forwarded client addresses and WEB_CONCURRENCY.
     for name in ("httpx", "httpcore", "urllib3"):
         logging.getLogger(name).setLevel(logging.ERROR)

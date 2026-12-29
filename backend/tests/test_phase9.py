@@ -93,6 +93,10 @@ def test_schema_and_bounds(tmp_path):
     with store.transaction() as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         db.execute("PRAGMA user_version=1")
+    with pytest.raises(sqlite3.DatabaseError):
+        store.load(60)
+    from backend.app.integrations.github.storage import migrate_v1
+    migrate_v1(store.path)
     assert not store.load(60)
     with store.transaction() as db:
         db.execute("PRAGMA user_version=3")

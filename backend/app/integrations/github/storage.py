@@ -1,5 +1,5 @@
 """Local SQLite state, with fenced writes and indexed cache lookups."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
 import json
@@ -33,20 +33,46 @@ def schema(tables):
     return {name: f"CREATE TABLE {name} ({columns})" for name, columns in tables.items()}
 
 
-def initialize(db, adopt):
+def layout(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     identity = db.execute("PRAGMA application_id").fetchone()[0]
     objects = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    return identity, version, objects
+
+
+def validate_existing(store):
+    """Inspect an existing file before opening the production writer."""
+    uri = store.path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        current = layout(db)
+    if current == (APP_ID, 2, schema(TABLES)):
+        return
+    if store.adopt and current == (0, 2, schema(LEGACY)):
+        return
+    raise sqlite3.DatabaseError("Unrecognized or migration-required database")
+
+
+def migrate_v1(path):
+    """Offline only, on an explicitly selected, backed-up version 1 database."""
+    uri = Path(path).absolute().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
+        db.execute("BEGIN EXCLUSIVE")
+        if layout(db) != (APP_ID, 1, schema(TABLES)):
+            raise sqlite3.DatabaseError("Expected a recognized BountySense v1 database")
+        db.execute("DELETE FROM cache")
+        db.execute("PRAGMA user_version=2")
+
+
+def initialize(db, adopt):
+    identity, version, objects = layout(db)
     if (identity, version, objects) == (0, 0, {}):
         for ddl in schema(TABLES).values():
             db.execute(ddl)
     elif adopt and identity == 0 and version == 2 and objects == schema(LEGACY):
         # Explicit adoption only. Preserve the legacy tables and quota state.
         db.execute(schema(TABLES)["revisions"])
-    elif identity == APP_ID and version in (1, 2) and objects == schema(TABLES):
-        if version == 2:
-            return
-        db.execute("DELETE FROM cache")
+    elif identity == APP_ID and version == 2 and objects == schema(TABLES):
+        return
     else:
         raise sqlite3.DatabaseError("Unrecognized BountySense database or schema")
     db.execute(f"PRAGMA application_id={APP_ID}")

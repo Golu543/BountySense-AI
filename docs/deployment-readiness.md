@@ -83,6 +83,92 @@ Chrome is needed only for `--browser`. The harness starts and stops its own temp
 - Use a TLS reverse proxy that validates the public hostname, forwards a configured Host, strips incoming forwarding headers and enforces its own authentication, connection limits and fair-use policy. Configure HTTPS redirects and HSTS there. Keep the app port private. Protect search capacity against one client consuming the shared allowance.
 - Run a single service instance on a local filesystem with SQLite locking. The database directory must be writable by UID/GID 10001 in Docker. Do not scale workers or share the file over a network mount. Back up with SQLite's backup facility or while stopped, test restoration on an isolated copy and check disk usage. Use a graceful stop longer than the server's 45-second timeout. Review long-running legacy searches separately.
 
+## Railway persistent SQLite (Phase 14.19.2)
+
+Use the Dockerfile build and leave the custom start command **empty**. Keep the image
+default user 10001:10001 and the local Compose configuration unchanged. The following
+settings apply only to a dedicated root-owned [Railway volume](https://docs.railway.com/volumes/reference).
+A [start command override](https://docs.railway.com/deployments/start-command) can bypass the launcher.
+
+| Setting | Value |
+|---|---|
+| Volume mount path | `/data` on the web service, one replica, one worker |
+| `RAILWAY_RUN_UID` | `0` for the launcher only |
+| `BOUNTYSENSE_DB` | `/data/bountysense/public.sqlite3` |
+| `BOUNTYSENSE_BIND` | `0.0.0.0` (image default) |
+| `PORT` | Use the Railway-provided value. Route the public domain to that port. |
+| `BOUNTYSENSE_HOSTS` | `loving-magic-production.up.railway.app,healthcheck.railway.app,localhost,127.0.0.1` |
+| [Healthcheck](https://docs.railway.com/deployments/healthchecks) | `/health`, then verify `/ready` separately |
+| [RAILWAY_DEPLOYMENT_DRAINING_SECONDS](https://docs.railway.com/variables/reference) | `55` |
+
+Apply the volume, settings and launcher-capable image together. Never set UID 0
+on an older image. A UID override also affects other commands run in the container.
+Do not use an alternate server command or run maintenance jobs as root.
+
+The isolated launcher requires a real Linux mount visible at /data in /proc/self/mountinfo.
+The mount root must be root-owned, readable and searchable by 10001, with the
+other execute bit set and no group or other write permission (tested with 0755).
+Both starting identities require the mount for the exact persistent path. Only
+UID 0 can prepare a missing child and needs permission to chown it and drop
+groups, GID and UID. UID 10001 requires an already prepared child. It never changes the mount root,
+existing directories or files. The child must be a real 0700 directory owned by
+10001:10001. The launcher replaces itself with setpriv and then the application
+under 10001:10001 with no new privileges. SQLite initialization precedes HTTP
+startup. A failed check stops the process. Investigate mount location, ownership,
+capacity, schema and capabilities instead of broadening permissions.
+
+### Database acceptance and deliberate migration
+
+- Keep `BOUNTYSENSE_ADOPT_V2` unset. The separate opt-in for an untagged
+  legacy v2 layout does not authorize v1 migration. A recognized current
+  database opens unchanged. Existing files receive a read-only schema check.
+- Fresh means no database and no SQLite journal, WAL or SHM files. Empty files,
+  orphan sidecars, unrecognized schemas and v1 databases stop startup. Preserve
+  failed storage for inspection. Do not remove sidecars to force startup.
+- For a recognized BountySense v1 database, stop writers and make a consistent
+  SQLite backup first. Keep an untouched backup off-volume and test restoration.
+  **Migration clears the cache** and advances the schema to v2. Run only after
+  authorizing that change, as a non-root user in the matching project checkout,
+  on a separate restored working copy in a private directory. For example:
+
+  ```sh
+  python -c "from backend.app.integrations.github.storage import migrate_v1; migrate_v1('/work/restore.sqlite3')"
+  ```
+
+  This explicit offline operation requires an existing, recognized v1 file.
+  Check `PRAGMA integrity_check` returns `ok`, `PRAGMA user_version` returns 2,
+  and verify quota, history and revision records before restoring the migrated
+  copy. Do not use this command as a service start or build command. For rollback
+  restore the untouched original backup with a compatible image, never change
+  the version number by hand.
+
+### Migration and rollback
+
+1. Plan downtime for volume redeployments. Before replacing the current service,
+   quiesce writes and take a consistent SQLite backup outside the ephemeral
+   filesystem. Check integrity on an isolated restored copy. Mounting /data
+   hides existing image files and does not copy earlier deployment state.
+   Starting empty loses cached reviews, history, revision guards and cooldowns.
+   Respect outstanding upstream reset windows before resuming searches.
+2. Prefer a fresh dedicated volume. To restore existing data, prepare the
+   private child with the exact ownership above and restore a consistent backup
+   as 10001 with mode 0600 while the service is stopped. Do not copy an active
+   database without its journal state. The launcher refuses a legacy
+   /data/public.sqlite3 at the mount root and does not migrate it.
+3. Verify /health and /ready, PID 1 identity, SQLite integrity and a known
+   non-sensitive record across a controlled redeploy. Health alone does not
+   demonstrate persistence. Back up the volume before any rollback.
+4. If startup fails, keep the volume intact and stop writes. Prefer reverting
+   to a compatible launcher image with the same path. For a pre-launcher image,
+   remove the UID override and restore the previous start settings and database
+   path together. Detach the volume without deleting it if reverting to ephemeral
+   storage. Restore the verified backup to storage writable by 10001 before
+   serving traffic. Never run two writers or assume rollback restores data.
+
+Local Docker checks used disposable volumes only. Railway mount permissions,
+capabilities, filesystem locking and actual persistence still require verification
+on that platform.
+
 ## Validation record
 
 | Check | Local result |

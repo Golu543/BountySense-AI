@@ -12,6 +12,7 @@ WORKDIR /app
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r backend/requirements.txt \
     && python -m pip check \
+    && test -x /usr/bin/setpriv \
     && groupadd --gid 10001 bounty \
     && useradd --no-create-home --uid 10001 --gid 10001 bounty \
     && install -d -o 10001 -g 10001 -m 0700 /data
@@ -24,4 +25,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["python", "-c", "import http.client,os; c=http.client.HTTPConnection('127.0.0.1',int(os.environ['PORT']),timeout=3); c.request('GET','/health',headers={'Host':os.getenv('BOUNTYSENSE_HOSTS','localhost').split(',')[0].strip()}); raise SystemExit(c.getresponse().status!=200)"]
 STOPSIGNAL SIGTERM
-CMD ["python", "-m", "backend.app.api.production"]
+CMD ["python", "-I", "-S", "/app/backend/app/container_start.py"]
