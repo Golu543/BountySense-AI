@@ -47,7 +47,11 @@ class BountyProvider:
     async def search(self, query):
         filters = parse(query)
         sample = await self.github.search(filters)
-        return render(sample)
+        reply = render(sample)
+        if filters.window:
+            reply.answer += (f"\nIssue creation window (UTC): {filters.window}. "
+                             "Reward posting time may differ.")
+        return reply
 
 
 def render(sample: Sample) -> SearchAnswer:

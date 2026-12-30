@@ -19,6 +19,7 @@ from ..integrations.github.miner import GitHub, Limited
 from ..integrations.github.storage import Busy, local_store
 from ..services.opportunities import Profile, report
 from ..services.miner_query import Unsupported
+from ..services.recent import REPOS
 from ..services.public_search import Missing, Paused, PublicSearch, route
 from ..services.telegraph import BountyProvider, SearchAnswer, SearchRequest
 
@@ -91,7 +92,7 @@ async def ready():
     if all(waits):
         return failure(503, "cooldown", "GitHub requests paused.", min(waits))
     return {"status": "degraded" if any(waits) else "ready",
-            "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia"],
+            "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia", "ecb"],
             "version": app.version}
 
 
@@ -127,6 +128,8 @@ async def run_search(body):
                 return failure(429, "busy", "Another scan is in progress.", 2)
             if plan is None:
                 return report(await provider.github.search(body))
+            if plan.category in REPOS:
+                return await public.search(plan, provider.github.quota)
             if not github:
                 return await public.search(plan)
             return await provider.search(body.query)

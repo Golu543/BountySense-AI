@@ -1,5 +1,8 @@
 # Phase 15.1 | Miner candidate
 
+Historical results below. See [Phase 15.3](telegraph-phase153.md) for the
+current draft slug, proposed rate cap, supported questions and limitations.
+
 This branch has no registration or official validation result. The draft uses
 the existing public HTTPS origin and external path /miner/v1/search. Confirm
 the deployed revision and route after a separately approved release. The

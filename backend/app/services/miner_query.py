@@ -1,6 +1,7 @@
 """Small, deliberately closed grammar for GitHub bounty searches."""
 from dataclasses import dataclass
 from decimal import Decimal
+from datetime import timedelta
 import re
 
 LANGUAGES = ("python", "typescript", "javascript", "go", "rust", "java", "ruby", "php")
@@ -23,12 +24,28 @@ class Filters:
     maximum: Decimal
     beginner: bool
     low_competition: bool
+    window: str = ""
+
+    def since(self, now):
+        if self.window == "today":
+            return now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if self.window == "this week":
+            return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        return now - timedelta(hours=24 if "24 hours" in self.window else 168)
 
 
 def parse(query: str) -> Filters:
     text = " ".join(query.lower().split())
     if not TARGET.search(text):
         raise Unsupported("Only GitHub bounty and issue searches are supported.")
+    window = ""
+    period = re.search(r" (?:posted |added |published )?(today|this week|(?:in the )?last (?:24 hours|7 days))[.!?]?$", text)
+    if period:
+        window = period[1]
+        text = re.sub(r"^(?:new|recent) ", "", text[:period.start()])
+    elif re.match(r"^(?:new|recent) ", text):
+        window = "last 7 days"
+        text = text.split(" ", 1)[1]
     intro = re.fullmatch(r"i know ([\w.+]+) and ([\w.+]+)\.\s*find suitable (bounties|issues|tasks)[.!]?", text)
     if intro:
         text = " ".join(intro.groups())
@@ -67,4 +84,4 @@ def parse(query: str) -> Filters:
         raise Unsupported("Unknown or ambiguous filters. Use one supported language and skill.")
     if not languages and not skills and not re.search(r"\bbount(?:y|ies)\b", query, re.I):
         raise Unsupported("Specify a bounty, supported language or skill.")
-    return Filters(next(iter(languages), None), next(iter(skills), None), low, high, easy, quiet)
+    return Filters(next(iter(languages), None), next(iter(skills), None), low, high, easy, quiet, window)

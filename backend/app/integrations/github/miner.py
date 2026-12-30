@@ -330,6 +330,8 @@ class GitHub:
         if isinstance(filters, Profile):
             return filters.queries()
         suffix = " is:public"
+        if filters.window:
+            suffix += " created:>=" + filters.since(datetime.now(timezone.utc)).date().isoformat()
         if filters.language:
             suffix += " language:" + filters.language
         if filters.skill:
@@ -501,6 +503,9 @@ class GitHub:
                 client.headers["Authorization"] = "Bearer " + self.token
             items = [item for item in await self.discover(client, filters, sample)
                      if (item["id"], item["updated_at"]) not in seen]
+            if isinstance(filters, Filters) and filters.window:
+                now = datetime.now(timezone.utc)
+                items = [row for row in items if created_in_window(row, filters.since(now), now)]
             sample.scanned = len(items)
             items = list(provenance.announcements(items, sample))
             profile = filters if isinstance(filters, Profile) else None
@@ -668,6 +673,13 @@ def validate_metadata(record):
         raise ValueError
     if record.get("html_url") is not None and not isinstance(record["html_url"], str):
         raise ValueError
+
+
+def created_in_window(row, start, now):
+    try:
+        return start <= datetime.fromisoformat(row["created_at"]) <= now
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def public_issue(item):

@@ -47,7 +47,7 @@ def test_offline_yaml_contract_subset():
     assert set(config) == {"version", "kind", "slug", "name", "base_url", "protocol",
                            "description", "rate_limit_per_sec", "endpoints", "semantics"}
     assert config["kind"] == "miner" and config["version"] == "1"
-    assert config["slug"].startswith("replace-") and config["base_url"] == "https://loving-magic-production.up.railway.app"
+    assert config["slug"] == "bountysense-dev-research-g543" and config["base_url"] == "https://loving-magic-production.up.railway.app"
     endpoint, = config["endpoints"]
     assert set(endpoint) == {"path", "external_path", "method", "intents", "description", "params"}
     assert endpoint["method"] == "POST" and endpoint["path"].startswith("/")

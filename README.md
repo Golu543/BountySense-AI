@@ -117,7 +117,7 @@ Discovery merges overlapping results and schedules timeline checks across reposi
 
 Verification coverage measures public timeline reviews. Search is bounded, GitHub data changes and cached snapshots age. The deterministic query grammar has limited vocabulary. Use structured filters for precise requests. Auto-review requires a click and stops after at most three additional passes, on a stall or on upstream interruption.
 
-The Telegraph-compatible local adapter exposes `answer`, `sources` and `brief` for supported queries. Supported public lookups are narrow. General web-search qualification, registration, official affiliation and real payment outcomes are unverified.
+The Telegraph-compatible local adapter exposes `answer`, `sources` and `brief` for supported queries. It supports bounded public lookups including GitHub releases and commits, dated research and recent issue discovery. See the [Telegraph reproduction and evidence guide](docs/telegraph-submission.md) and [submission drafts](docs/submission-drafts.md). General web-search qualification, registration, official affiliation and real payment outcomes are unverified.
 
 ## Privacy and security
 

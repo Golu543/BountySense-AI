@@ -1,0 +1,92 @@
+"""Bounded public repository and publication lookups."""
+from datetime import date, datetime, timedelta, timezone
+import re
+from urllib.parse import quote
+
+REPO = r"([a-z0-9][a-z0-9-]{0,38}/[a-z0-9][a-z0-9_.-]{0,99})"
+REPOSITORY = re.compile(
+    r"(?:(?:what is the|show|list|find) )?(latest (?:stable )?(?:github )?(?:release|version)"
+    r"|recent (?:public )?(?:github |repository )?(?:activity|commits)|latest commits)"
+    r" (?:in|of|for|on) (?:github )?" + REPO)
+PAPER = re.compile(
+    r"(?:(?:find|list|show) )?(?:(latest|recent) )?(?:(?:academic|research) )?"
+    r"(?:papers|studies) (?:on|about) ([a-z][a-z0-9 -]{2,75}?)"
+    r"(?: (?:published )?(?:since (20\d\d(?:-\d\d-\d\d)?)|(this month)))?")
+REPOS = ("release", "commits")
+
+
+def research(text):
+    match = PAPER.fullmatch(text)
+    if not match:
+        return None
+    recent, topic, since, month = match.groups()
+    if not (recent or since or month) or re.search(
+            r"\b(?:latest|recent|since|before|after|today|not|except|without|20\d\d|published|last)\b", topic):
+        return None
+    today = datetime.now(timezone.utc).date()
+    if since:
+        try:
+            start = date.fromisoformat(since + ("-01-01" if len(since) == 4 else ""))
+        except ValueError:
+            return None
+    else:
+        start = today.replace(day=1) if month else today - timedelta(days=89)
+    if 0 <= (today - start).days <= 5 * 365:
+        return topic, start.isoformat()
+
+
+def publication(work, start):
+    try:
+        parts, = work["published"]["date-parts"]
+        if len(parts) != 3 or not all(type(n) is int for n in parts):
+            return None
+        day = date(*parts)
+    except (KeyError, ValueError, TypeError):
+        return None
+    if start <= day.isoformat() <= datetime.now(timezone.utc).date().isoformat():
+        return day.isoformat()
+
+
+def endpoint(plan):
+    url = "https://api.github.com/repos/" + plan.topic
+    if plan.category == "release":
+        return url + "/releases/latest", {}
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    return url + "/commits", {"since": since.isoformat(timespec="seconds"), "per_page": 5}
+
+
+def repository(plan, data, missing):
+    base = "https://github.com/" + plan.topic
+    now = datetime.now(timezone.utc)
+    if plan.category == "release":
+        tag = data["tag_name"]
+        if (data["draft"] is not False or data["prerelease"] is not False
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_/-]{0,99}", tag)
+                or any(part in ("", ".", "..") for part in tag.split("/"))):
+            raise missing
+        url = base + "/releases/tag/" + quote(tag, safe="/+")
+        published = datetime.fromisoformat(data["published_at"])
+        if (published > now or data["html_url"].casefold() != url.casefold()
+                or not data["html_url"].endswith("/" + tag)):
+            raise missing
+        return (f"GitHub marks {tag} as the latest release of {plan.topic}, published "
+                f"{published.isoformat()} [1]. Check the release notes for compatibility.",
+                [url], "GitHub identified the latest published release.")
+    if not isinstance(data, list) or len(data) > 5:
+        raise ValueError
+    lines, urls = [], []
+    for item in data:
+        sha = item["sha"]
+        if not re.fullmatch("[a-f0-9]{40}", sha):
+            raise ValueError
+        url = base + "/commit/" + sha
+        stamp = datetime.fromisoformat(item["commit"]["committer"]["date"])
+        if (item["html_url"].casefold() != url or url in urls
+                or not now - timedelta(days=7) <= stamp <= now):
+            continue
+        urls.append(url)
+        lines.append(f"[{len(urls)}] {sha[:12]} committed {stamp.isoformat()}")
+    if not urls:
+        raise missing
+    return (f"Default branch of {plan.topic}, sampled commits in the last seven days:\n"
+            + "\n".join(lines), urls, "GitHub shows recent default branch activity.")

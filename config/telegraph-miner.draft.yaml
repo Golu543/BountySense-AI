@@ -1,18 +1,18 @@
 {
   "version": "1",
   "kind": "miner",
-  "slug": "replace-with-unique-slug",
+  "slug": "bountysense-dev-research-g543",
   "name": "BountySense AI",
   "protocol": "generic",
-  "description": "GitHub lead review, Wikipedia introductions, PyPI metadata, Crossref titles and World Bank country records. Limited topic coverage.",
+  "description": "GitHub opportunities, releases and commits, Wikipedia facts, dated ECB rates, PyPI releases, dated Crossref titles and World Bank records. Limited topic coverage.",
   "base_url": "https://loving-magic-production.up.railway.app",
-  "rate_limit_per_sec": 1,
+  "rate_limit_per_sec": 0.08,
   "endpoints": [
     {
       "path": "/search",
       "external_path": "/miner/v1/search",
       "method": "POST",
-      "description": "Find GitHub bounties or issues, look up a PyPI package or version, find papers on a topic, look up a country record, or request an encyclopedia introduction.",
+      "description": "Find GitHub bounties by skill and issue creation window, latest release or recent commits for owner/repo, PyPI version, dated papers, country records, ECB reference rates or encyclopedia facts. Shared service limit of six searches per minute.",
       "intents": ["WEB_SEARCH_GENERAL"],
       "params": {
         "body": {
