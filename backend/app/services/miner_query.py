@@ -39,6 +39,7 @@ def parse(query: str) -> Filters:
     if not TARGET.search(text):
         raise Unsupported("Only GitHub bounty and issue searches are supported.")
     window = ""
+    text = re.sub(r"^(?:find|show|list) (?:me )?(?=(?:new|recent) )", "", text)
     period = re.search(r" (?:posted |added |published )?(today|this week|(?:in the )?last (?:24 hours|7 days))[.!?]?$", text)
     if period:
         window = period[1]

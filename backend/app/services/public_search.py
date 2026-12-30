@@ -13,7 +13,8 @@ from urllib.parse import quote
 import httpx
 
 from .miner_query import Unsupported, TARGET, parse
-from . import rates, recent, reference
+from .. import miner_trace
+from . import rates, recent, reference, web
 from .telegraph import SearchAnswer, plain_brief
 
 BANK = "https://api.worldbank.org/v2/country"
@@ -31,13 +32,24 @@ class Route:
     intent: str = "overview"
 
 
-def route(query):
-    text = " ".join(query.lower().split()).rstrip("?.!")
+def route(query, *, web_enabled=False):
+    query = " ".join(query.split()).rstrip("?.!")
+    query = re.sub(r"^(?:please |(?:can|could|would) you (?:please )?)", "", query, flags=re.I)
+    query = re.sub(r"^(?:show|give|tell) me (?!about )(?:the )?", "", query, flags=re.I)
+    query = re.sub(r"^(?:the )?capital of ", "capital of ", query, flags=re.I)
+    query = re.sub(r"^list the ", "list ", query, flags=re.I)
+    query = re.sub(r"^which region is ", "what region is ", query, flags=re.I)
+    query = re.sub(r"^(what is the )?most recent release ", "latest release ", query, flags=re.I)
+    query = re.sub(r"^which version of ([a-z0-9._-]+) is (?:the )?latest on pypi$",
+                   r"latest pypi version of \1", query, flags=re.I)
+    text = query.lower()
     if TARGET.search(text):
         parse(query)
         return Route("bounty" if re.search(r"\bbount", text) else "developer", query)
     if PRIVATE.search(text):
         raise Unsupported("Sensitive or unsupported search terms.")
+    if magnitude := web.earthquake_query(text):
+        return Route("quakes", magnitude)
     if match := recent.REPOSITORY.fullmatch(text):
         mode, repo = match.groups()
         return Route("commits" if "commit" in mode or "activity" in mode else "release", repo)
@@ -64,9 +76,13 @@ def route(query):
         return Route("region", match[1])
     if match := rates.QUERY.fullmatch(text):
         return Route("rates", " ".join(match.groups()).upper())
-    topic = reference.subject(" ".join(query.split()).rstrip("?.!"))
-    if topic:
+    topic = reference.subject(query)
+    # Do not interpret a long, multi-clause question as a literal page title.
+    if topic and (topic[1] != "overview" or len(topic[0].split()) < 6
+                  or not web.eligible(text, web_enabled)):
         return Route("reference", *topic)
+    if web.eligible(text, web_enabled):
+        return Route("web" if web_enabled else "fulltext", text)
     raise Unsupported("Try a public subject, dated papers, PyPI version or GitHub owner/repository release.")
 
 
@@ -103,7 +119,8 @@ def summarize(plan, data):
             return row["region" if plan.category == "region" else "incomeLevel"]["value"]
         found = {(r["iso2Code"], field(r)) for r in rows
                  if r["region"]["id"] != "NA" and field(r)
-                 and topic in (r["name"].casefold(), r["iso2Code"].lower(), r["id"].lower())}
+                 and (topic in (r["iso2Code"].lower(), r["id"].lower())
+                      or topic.replace(" ", "") == r["name"].casefold().replace(" ", ""))}
         if not found:
             raise Missing
         if len(found) != 1:
@@ -168,21 +185,24 @@ def summarize(plan, data):
 
 
 class PublicSearch:
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, web_key=None):
+        self.web_key = web_key
         self.transport = transport
         self.cache = OrderedDict()
         self.next_read = {}
 
     async def search(self, plan, quota=None):
         topic = plan.topic
-        if plan.category in recent.REPOS:
+        if plan.category in ("fulltext", "web", "quakes"):
+            url, params = web.request(plan)
+        elif plan.category in recent.REPOS:
             url, params = recent.endpoint(plan)
         elif plan.category == "dated":
             today = datetime.now(timezone.utc).date()
             url, params = WORKS, {"query.title": topic, "rows": 12,
                                   "select": "title,DOI,type,published",
                                   "filter": f"from-pub-date:{plan.intent},until-pub-date:{today}",
-                                  "sort": "published", "order": "desc"}
+                                  "sort": "relevance", "order": "desc"}
         elif plan.category == "academic":
             url, params = WORKS, {"query.title": topic, "rows": 8, "select": "title,DOI,type"}
         elif plan.category == "rates":
@@ -216,7 +236,14 @@ class PublicSearch:
                                               "Accept-Encoding": "identity"}) as client:
             if quota is not None:
                 quota.reserve("core")
-            async with client.stream("GET", url, params=params) as response:
+            method, options = "GET", {"params": params}
+            if plan.category == "web":
+                if not self.web_key or url != web.BRAVE:
+                    raise Missing
+                method = "POST"
+                options = {"json": params, "headers": {"X-Subscription-Token": self.web_key}}
+            miner_trace.mark(upstream_attempted=True)
+            async with client.stream(method, url, **options) as response:
                 if quota is not None:
                     quota.observe("core", response)
                 if response.status_code in (403, 429) or "retry-after" in response.headers:
@@ -242,19 +269,23 @@ class PublicSearch:
                     if len(raw) > (65536 if plan.category == "rates" else 4_000_000):
                         raise ValueError
         data = raw if plan.category == "rates" else json.loads(raw)
-        if plan.category == "reference" and isinstance(data, dict) and "error" in data:
+        if plan.category in ("reference", "fulltext") and isinstance(data, dict) and "error" in data:
             if data["error"].get("code") in ("ratelimited", "maxlag"):
                 self.next_read[host] = time.monotonic() + 60
                 raise Paused(60)
             raise ValueError
         if plan.category == "rates":
             text, urls, brief, published = rates.quote(topic, raw, Missing)
+        elif plan.category in ("web", "fulltext", "quakes"):
+            text, urls, brief = web.evidence(plan, data, Missing)
         elif plan.category in recent.REPOS:
             text, urls, brief = recent.repository(plan, data, Missing)
         else:
             text, urls, brief = summarize(plan, data)
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=plain_brief(brief))
+        if plan.category in ("web", "quakes"):
+            return answer
         cached = (published, answer) if plan.category == "rates" else answer
         ttl = 60 if plan.category in (*recent.REPOS, "current", "dated") else 120
         self.cache[key] = time.monotonic() + ttl, cached

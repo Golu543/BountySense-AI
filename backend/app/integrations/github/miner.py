@@ -18,6 +18,7 @@ from . import availability, boards, offers, provenance, verify
 from ...services.opportunities import MODULE_PREFIX, Profile, match, task_hits, language_roles
 from .storage import Busy, digest
 from .quota import Budget, Limited, append_chunk, validate_size
+from ... import miner_trace
 from ...services.miner_query import Filters, LANGUAGES
 from ...services.rank import evaluate
 from ...services.priority import classification, explain
@@ -297,6 +298,7 @@ class GitHub:
             try:
                 self.quota.reserve(resource)
                 self.stats[resource + "_calls"] += 1
+                miner_trace.mark(upstream_attempted=True)
                 async with client.stream("GET", url, params=params,
                                          headers={"Accept-Encoding": "identity"}) as response:
                     if self.token and response.status_code == 401:

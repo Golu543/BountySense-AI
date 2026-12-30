@@ -15,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import advanced
+from .. import miner_trace
 from ..integrations.github.miner import GitHub, Limited
 from ..integrations.github.storage import Busy, local_store
 from ..services.opportunities import Profile, report
@@ -32,14 +33,14 @@ provider = BountyProvider(GitHub(
     store=local_store(), ttl=int(os.getenv("BOUNTYSENSE_TTL", "600")),
     token=os.getenv("GITHUB_TOKEN"),
     pages=int(os.getenv("BOUNTYSENSE_PAGES", "2")), diversify=True))
-public = PublicSearch()
+public = PublicSearch(web_key=os.getenv("BRAVE_SEARCH_API_KEY"))
 # No extra outbound concurrency. Allow two short waits for a public cache fill.
 public_waiters = BoundedSemaphore(2)
 
 
 @app.middleware("http")
 async def timing(request: Request, call_next):
-    request_id = uuid4().hex
+    request_id = (miner_trace.current.get() or {}).get("request_id") or uuid4().hex
     started = time.perf_counter()
     response = await call_next(request)
     elapsed = round((time.perf_counter() - started) * 1000, 1)
@@ -71,6 +72,7 @@ async def diagnostics(request: Request):
 
 
 def failure(status, code, message, retry=0):
+    miner_trace.mark(rejection=code)
     log.info("miner status=%d code=%s", status, code)
     headers = {"Retry-After": str(retry)} if retry else {}
     return JSONResponse({"error": {"code": code, "message": message}},
@@ -82,6 +84,7 @@ async def invalid(request: Request, exc: RequestValidationError):
     if request.url.path == "/v3/opportunities":
         return failure(422, "invalid_profile", "Check skills, USD bounds and preferences.")
     if request.url.path == "/miner/v1/search":
+        miner_trace.validation(exc)
         return failure(422, "invalid_request", "Expected a JSON object with one query string.")
     return await request_validation_exception_handler(request, exc)
 
@@ -121,7 +124,9 @@ async def run_search(body):
     acquired = github = False
     try:
         async with asyncio.timeout(DEADLINE):
-            plan = None if isinstance(body, Profile) else route(body.query)
+            plan = None if isinstance(body, Profile) else route(body.query, web_enabled=bool(public.web_key))
+            if plan is not None:
+                miner_trace.mark(route=plan.category)
             github = plan is None or plan.category in ("bounty", "developer")
             acquired = slot.acquire(blocking=False)
             if not acquired and not github and public_waiters.acquire(blocking=False):
@@ -148,7 +153,11 @@ async def run_search(body):
     except Paused as exc:
         return failure(503, "source_limited", "Source requests paused.", exc.seconds)
     except Unsupported as exc:
-        return failure(422, "unsupported_query", str(exc))
+        response = failure(422, "unsupported_query", str(exc))
+        trace = miner_trace.current.get()
+        if trace and trace["upstream_attempted"]:
+            miner_trace.mark(rejection="ambiguous_evidence")
+        return response
     except Limited:
         return failure(503, "github_limited", "Access denied or rate limited.",
                        max(1, provider.retry_after))
@@ -163,3 +172,6 @@ async def run_search(body):
     finally:
         if acquired:
             slot.release()
+
+
+app.add_middleware(miner_trace.Trace)

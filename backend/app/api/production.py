@@ -19,7 +19,7 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from . import advanced, miner
-from .. import container_start
+from .. import container_start, miner_trace
 from ..integrations.github.storage import validate_existing
 
 DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
@@ -64,7 +64,7 @@ class Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         started = monotonic()
-        request_id = uuid4().hex
+        request_id = (miner_trace.current.get() or {}).get("request_id") or uuid4().hex
         sent = False
 
         async def secure(message):
@@ -157,6 +157,7 @@ def create_app(dist=DIST):
     app = FastAPI(title="BountySense AI", version="0.10.0", redirect_slashes=False,
                   docs_url=None, redoc_url=None, openapi_url="/openapi.json" if docs else None)
     app.add_middleware(Guard, hosts=allowed_hosts(), limit=integer("BOUNTYSENSE_SEARCH_RPM", 6, 60))
+    app.add_middleware(miner_trace.Trace)
     app.add_exception_handler(sqlite3.Error, miner.unavailable)
 
     @app.exception_handler(RequestValidationError)
@@ -165,6 +166,7 @@ def create_app(dist=DIST):
         if route == "/v3/opportunities":
             return miner.failure(422, "invalid_profile", "Check skills, USD bounds and preferences.")
         if route == "/miner/v1/search":
+            miner_trace.validation(exc)
             return miner.failure(422, "invalid_request", "Expected a JSON object with one query string.")
         # Retain the legacy detail array without echoing input or custom field names.
         return JSONResponse({"detail": [{"loc": ["body"], "msg": "Invalid request",

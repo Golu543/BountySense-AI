@@ -1,9 +1,47 @@
 # BountySense AI | Mission 09 provider guide
 
-**Candidate only.** Registration, activation, independent evaluation, deployment
-of this revision and proven Telegraph delivery remain pending. The public
+**Registration 7843 rejected.** Activation, deployment of the revised code
+and verified delivery remain pending. The public
 dashboard and the callable Miner are separate interfaces. The dashboard's
 demo uses synthetic examples. Do not submit those as live results.
+
+## Rejection diagnosis and search fallback
+
+[7843 validation](https://devnode.telegraphprotocol.com/api/miners/7843/validation)
+reported zero answers to five questions on 2026-12-30 at 11:04:18 UTC.
+The published record lacks the individual inputs. The
+[sandbox](https://anjoman.ai/docs/miners/validation-api) accepts some 4xx
+responses as proof of reachability. Independent validation counts them as
+unanswered. The [mapping](https://anjoman.ai/docs/miners/yaml-config)
+uses a flat JSON object with only a string query. Do not wrap it in params.
+
+Correlate the miner_request JSON line by UTC and server request_id.
+invalid_request indicates a malformed body or contract, unsupported_query
+a routing refusal, ambiguous_evidence a refusal after retrieval, search_limit
+or busy a 429. Fields are restricted to query, body and extra. A false
+upstream_attempted also occurs on cache hits. Never capture raw inputs.
+
+Default search adds [MediaWiki full-text search](https://www.mediawiki.org/wiki/API:Search)
+for eligible public topics and [USGS](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php)
+for global 24-hour counts at magnitude 2.5 or 4.5. Search returns excerpts,
+not independent corroboration. Difficult questions can fail relevance checks.
+For a separately approved broader search subscription, obtain a
+[Brave Web Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
+key, set a spending cap with the provider, add BRAVE_SEARCH_API_KEY as a
+server-only secret and restart. Leave unset for keyless operation. Enabling
+it sends eligible public search terms to Brave and may incur charges.
+The client requests five results, never follows result links, requires a
+recent page date for time-sensitive queries and does not cache Brave output.
+Only mock transport was tested. Confirm account terms and snippets rights.
+
+With both provider keys absent and BOUNTYSENSE_DB pointing to a fresh
+temporary path, run `python -m scripts.miner_challenge`. The first five
+prompts use a fresh six-RPM guard. The remaining local ASGI probes measure
+retrieval in isolation. On December 30, 24/32 returned cited responses,
+including two empty partial bounty reviews. Four lacked evidence, two
+failed upstream and two were refused. Median 1.096 seconds. Nine sampled
+sources matched expected facts. Markers and citations cannot certify
+correctness. This is separate from node validation.
 
 ## Reproduce locally
 
@@ -101,8 +139,8 @@ conditions before public serving.
    Test independently with fresh supported, ambiguous and failure inputs.
 2. Recheck [canonical intent](https://devnode.telegraphprotocol.com/engine/v1/intents/WEB_SEARCH_GENERAL)
    and [slug lookup](https://devnode.telegraphprotocol.com/engine/validator/v1/miners/bountysense-dev-research-g543).
-   The earlier lookup returned miner not found. No reservation is held.
-3. In [Earn](https://anjoman.ai/dashboard/earn) use the pre-registration
+   Confirm that the slug belongs to the existing ID before any owner action.
+3. In [Earn](https://anjoman.ai/dashboard/earn) use the descriptor
    sandbox with the [draft](../config/telegraph-miner.draft.yaml).
    The dashboard requires an integer. Revalidate the exact draft with
    `rate_limit_per_sec: 1`, the smallest positive node-side cap in whole
@@ -114,9 +152,10 @@ conditions before public serving.
    shares six searches per rolling minute across all callers, including
    cache hits. Confirm supported pacing (e.g. 12 seconds between requests
    with one slot per minute left for other callers) and HTTP 429 Retry-After
-   handling before registration. If the node cannot respect that budget,
-   pause registration. Keep public and upstream protections enabled.
-4. Only after explicit approval follow the [registration guide](https://anjoman.ai/docs/miners/miner-registration).
+   handling before revalidation. If the node cannot respect that budget,
+   pause the update. Keep public and upstream protections enabled.
+4. After explicit approval use the owner updateMiner flow for ID 7843 per
+   [validation rules](https://anjoman.ai/docs/miners/miner-validation).
    Confirm identity, payout address, exact intent, price, network, gas and bond.
    Save pinned YAML URL, SHA-256, transaction and registration ID separately.
    Verify active status at `/api/miners/{id}` and inspect
