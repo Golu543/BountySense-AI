@@ -142,11 +142,15 @@ def test_last_quota_reserved_once(tmp_path):
 
 
 def test_single_bucket_exhaustion_preserves_partial_service(tmp_path, monkeypatch):
-    gh = engine(tmp_path, Fake())
+    # Search can still cite exclusions without spending the exhausted core budget.
+    row = issue(body="Bounty $70 credits")
+    gh = engine(tmp_path, Fake(items=[row]))
     monkeypatch.setattr(miner, "provider", BountyProvider(gh))
     gh.quota.observe("core", httpx.Response(200, headers={"x-ratelimit-remaining": "0"}))
     assert call(path="/ready").json()["status"] == "degraded"
-    assert call().status_code == 200
+    response = call()
+    assert response.status_code == 200
+    assert row["html_url"] in response.json()["sources"] and gh.stats["core_calls"] == 0
 
 
 def test_data_minimization(tmp_path):
@@ -227,11 +231,14 @@ def test_diagnostics_and_auth_isolation(tmp_path, monkeypatch):
     def handler(request):
         assert request.url.host == "api.github.com"
         assert request.headers["authorization"] == "Bearer " + marker
-        return httpx.Response(200, json=dict(items=[], total_count=0, incomplete_results=False))
+        if request.url.path.endswith("/timeline"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=dict(items=[issue()], total_count=1, incomplete_results=False))
     gh = engine(tmp_path, handler, token=marker)
     monkeypatch.setattr(miner, "provider", BountyProvider(gh))
     response = call()
     assert response.status_code == 200 and response.headers["server-timing"]
+    assert issue()["html_url"] in response.json()["sources"]
     stats = call(path="/diagnostics")
     assert stats.headers["x-request-id"] != response.headers["x-request-id"]
     assert marker not in stats.text and "Python" not in stats.text

@@ -1,4 +1,4 @@
-"""Narrow public lookups. Never send arbitrary requests or raw prompts upstream."""
+"""Route public questions to fixed provider endpoints and validate their evidence."""
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -14,10 +14,10 @@ import httpx
 
 from .miner_query import Unsupported, TARGET, parse
 from .. import miner_trace
-from . import rates, recent, reference, web
+from . import organization, rates, recent, records, reference, web
 from .telegraph import SearchAnswer, plain_brief
 
-BANK = "https://api.worldbank.org/v2/country"
+BANK = records.BANK
 PYPI = "https://pypi.org/pypi/"
 WORKS = "https://api.crossref.org/works"
 PACKAGE = r"([a-z0-9](?:[a-z0-9._-]{0,60}[a-z0-9])?)"
@@ -32,24 +32,46 @@ class Route:
     intent: str = "overview"
 
 
-def route(query, *, web_enabled=False):
-    query = " ".join(query.split()).rstrip("?.!")
-    query = re.sub(r"^(?:please |(?:can|could|would) you (?:please )?)", "", query, flags=re.I)
+def normalized(query):
+    query = " ".join(query.replace("’", "'").split()).rstrip("?.! ")
+    query = re.sub(r"^(?:what|who|where|when)'s\b", lambda m: m[0][:-2] + " is", query, flags=re.I)
+    query = re.sub(r"^(?:please[ ,]+|(?:can|could|would) you (?:please )?|"
+                   r"(?:help me |i want to |i'd like to )|tell me (?=(?:who|what|where|when|how) ))+", "", query, flags=re.I)
+    query = re.sub(r"^(?:search(?: the web)? for|look up|find|show|list) (?:me )?(?:the )?(?="
+                   r"(?:latest|current|recent|newest|most recent|who|what|where|when|how)\b)", "", query, flags=re.I)
+    query = re.sub(r"\b(?:most recent|newest)\b", "latest", query, flags=re.I)
+    query = re.sub(r"\bcapital city of\b", "capital of", query, flags=re.I)
+    query = re.sub(r"^(?:which|what) (?:github )?(release|version) is (?:the )?latest (?:for|of) ",
+                   r"latest \1 of ", query, flags=re.I)
+    query = re.sub(r"^(?:what is (?:the )?)?latest (?:github )?releases? (?:for|of) ",
+                   "latest release of ", query, flags=re.I)
+    query = re.sub(r"^(?:latest|recent) (github )?commit\b", r"recent \1commits", query, flags=re.I)
+    query = re.sub(r"^(?:(?:find|show|list|search for) )?((?:(?:latest|recent|research|academic) )*)"
+                   r"(?:paper|study|publications?|articles?) (on|about) ", r"\1papers \2 ", query, flags=re.I)
     query = re.sub(r"^(?:show|give|tell) me (?!about )(?:the )?", "", query, flags=re.I)
     query = re.sub(r"^(?:the )?capital of ", "capital of ", query, flags=re.I)
     query = re.sub(r"^list the ", "list ", query, flags=re.I)
     query = re.sub(r"^which region is ", "what region is ", query, flags=re.I)
-    query = re.sub(r"^(what is the )?most recent release ", "latest release ", query, flags=re.I)
     query = re.sub(r"^which version of ([a-z0-9._-]+) is (?:the )?latest on pypi$",
                    r"latest pypi version of \1", query, flags=re.I)
+    return query
+
+
+def route(query, *, web_enabled=False):
+    query = normalized(query)
     text = query.lower()
     if TARGET.search(text):
         parse(query)
         return Route("bounty" if re.search(r"\bbount", text) else "developer", query)
-    if PRIVATE.search(text):
+    if PRIVATE.search(text) or re.search(r"\b(?:private|personal|confidential|login|password|passport|ssn)\b", text):
         raise Unsupported("Sensitive or unsupported search terms.")
-    if magnitude := web.earthquake_query(text):
+    if magnitude := records.earthquake(text):
         return Route("quakes", magnitude)
+    if not web.sensitive(text):
+        if name := organization.executive(text):
+            return Route("organization", name, "ceo")
+        if stat := records.statistic(text):
+            return Route("indicator", *stat)
     if match := recent.REPOSITORY.fullmatch(text):
         mode, repo = match.groups()
         return Route("commits" if "commit" in mode or "activity" in mode else "release", repo)
@@ -76,12 +98,14 @@ def route(query, *, web_enabled=False):
         return Route("region", match[1])
     if match := rates.QUERY.fullmatch(text):
         return Route("rates", " ".join(match.groups()).upper())
-    topic = reference.subject(query)
+    topic = None if web.NOW.search(text) or web.acronym(text) else reference.subject(query)
     # Do not interpret a long, multi-clause question as a literal page title.
     if topic and (topic[1] != "overview" or len(topic[0].split()) < 6
                   or not web.eligible(text, web_enabled)):
         return Route("reference", *topic)
     if web.eligible(text, web_enabled):
+        if not web_enabled and web.NOW.search(text) and web.headlines(text):
+            return Route("news", text)
         return Route("web" if web_enabled else "fulltext", text)
     raise Unsupported("Try a public subject, dated papers, PyPI version or GitHub owner/repository release.")
 
@@ -110,26 +134,17 @@ def summarize(plan, data):
     if plan.category == "reference":
         return reference.introduction(topic, data, Missing, Unsupported, plan.intent)
     if plan.category in ("country", "region", "income"):
-        meta, rows = data
-        if meta["pages"] != 1 or not isinstance(rows, list):
-            raise ValueError
-        def field(row):
-            if plan.category == "country":
-                return row["capitalCity"]
-            return row["region" if plan.category == "region" else "incomeLevel"]["value"]
-        found = {(r["iso2Code"], field(r)) for r in rows
-                 if r["region"]["id"] != "NA" and field(r)
-                 and (topic in (r["iso2Code"].lower(), r["id"].lower())
-                      or topic.replace(" ", "") == r["name"].casefold().replace(" ", ""))}
-        if not found:
+        row = records.country(topic, data, Missing, Unsupported)
+        code = row["iso2Code"]
+        capital = (row["capitalCity"] if plan.category == "country" else
+                   row["region" if plan.category == "region" else "incomeLevel"]["value"])
+        if not capital:
             raise Missing
-        if len(found) != 1:
-            raise Unsupported("Conflicting country records.")
-        code, capital = found.pop()
+        capital = clean(capital)
         if not re.fullmatch("[A-Z]{2}", code):
             raise ValueError
         label = {"country": "capital", "income": "income group", "region": "region"}[plan.category]
-        sentence = f"The World Bank lists {clean(capital)} as the {label} of {topic.title()}."
+        sentence = f"The World Bank lists {capital} as the {label} of {topic.title()}."
         return sentence, [f"{BANK}/{code}?format=json"], f"The {label} of {topic.title()} is {capital}."
     if plan.category in ("technical", "current"):
         info = data["info"]
@@ -144,15 +159,21 @@ def summarize(plan, data):
         sentence = f"PyPI lists {topic} version {version}."
         answer = sentence
         if plan.category == "technical":
-            answer += " Publisher description: " + clean(info["summary"], 600)
-        brief = sentence if len(sentence) <= 80 else f"The PyPI version is {version}."
+            summary = clean(info["summary"], 600)
+            answer += " Publisher description: " + summary
+            sentence = f"{topic} is described as {summary.rstrip('.')}."
+        brief = sentence if len(sentence) <= 80 or plan.category == "technical" else f"The PyPI version is {version}."
         return answer, [f"https://pypi.org/project/{topic}/"], brief
     required = set(re.findall("[a-z0-9]+", topic)) - {"a", "an", "of", "the", "and", "in", "for", "on"}
     if not required:
         raise Unsupported("A substantive research topic is required.")
-    records, dates = {}, {}
+    titles_by_doi, dates = {}, {}
     for work in data["message"]["items"]:
         if work.get("type") not in {"journal-article", "proceedings-article", "posted-content"}:
+            continue
+        # Crossref also categorizes journal news and editorials as articles.
+        if (re.search(r"(?:^|[./_-])(?:newsarticle|editorial|correction|retraction)(?:$|[./_-])",
+                      work.get("DOI", ""), re.I) or work.get("subtype") in {"news", "editorial"}):
             continue
         titles = work.get("title")
         if not titles or not isinstance(titles, list) or not isinstance(titles[0], str):
@@ -162,7 +183,7 @@ def summarize(plan, data):
         if (not required <= set(re.findall("[a-z0-9]+", title.lower()))
                 or len(title) > 300 or not re.fullmatch(r"10\.\d{4,9}/[-a-z0-9._;()/]+", doi)):
             continue
-        if doi in records and records[doi].casefold() != title.casefold():
+        if doi in titles_by_doi and titles_by_doi[doi].casefold() != title.casefold():
             raise Unsupported("Conflicting titles for the same DOI.")
         if plan.category == "dated":
             day = recent.publication(work, plan.intent)
@@ -171,17 +192,25 @@ def summarize(plan, data):
             if doi in dates and dates[doi] != day:
                 raise Unsupported("Conflicting publication dates.")
             dates[doi] = day
-        records[doi] = title
-    if not records:
+        titles_by_doi[doi] = title
+    if not titles_by_doi:
         raise Missing
-    chosen = list(records.items())[:3]
+    chosen = list(titles_by_doi.items())[:3]
     if dates:
-        chosen = [(doi, f"{dates[doi]} {records[doi]}")
+        chosen = [(doi, f"{dates[doi]} {titles_by_doi[doi]}")
                   for doi in sorted(dates, key=dates.get, reverse=True)[:3]]
     answer = "Crossref title matches (metadata only, findings not evaluated):\n"
     answer += "\n".join(f"[{i}] {title}" for i, (_, title) in enumerate(chosen, 1))
-    return answer, ["https://doi.org/" + quote(doi, safe="/") for doi, _ in chosen], (
-        f"{len(chosen)} paper {'title matches' if len(chosen) == 1 else 'titles match'} the search.")
+    brief = f"Crossref lists {len(chosen)} matching titles on {topic}."
+    if dates:
+        brief = f"One matching paper on {topic} was published on {dates[chosen[0][0]]}."
+    for doi, _ in chosen:
+        title = titles_by_doi[doi].rstrip(".")
+        candidate = (f"{title} was published on {dates[doi]}." if dates else f"Crossref lists {title}.")
+        if plain_brief(candidate) == candidate:
+            brief = candidate
+            break
+    return answer, ["https://doi.org/" + quote(doi, safe="/") for doi, _ in chosen], brief
 
 
 class PublicSearch:
@@ -190,18 +219,58 @@ class PublicSearch:
         self.transport = transport
         self.cache = OrderedDict()
         self.next_read = {}
+        self.countries_until = 0
+        self.countries = None
+
+    async def resolve(self, plan):
+        """One bounded alternate, preserving constraints and upstream failures."""
+        try:
+            result = await self.search(plan)
+            if result.direct:
+                return result
+            raise Missing
+        except (Missing, httpx.TimeoutException, httpx.NetworkError) as error:
+            fallback = None
+            if plan.category == "reference":
+                if plan.intent in ("headquarters", "founded"):
+                    fallback = Route("organization", plan.topic, plan.intent)
+                elif plan.intent in ("overview", "person") and len(plan.topic.split()) > 1:
+                    fallback = Route("title", plan.topic, plan.intent)
+            elif plan.category == "web" and isinstance(error, (httpx.TimeoutException, httpx.NetworkError)):
+                if not web.NOW.search(plan.topic):
+                    fallback = Route("fulltext", plan.topic)
+            elif plan.category == "fulltext" and web.acronym(plan.topic):
+                fallback = Route("expansion", plan.topic)
+            elif plan.category == "fulltext" and not web.NOW.search(plan.topic):
+                terms = web.terms(plan.topic)
+                if 2 <= len(terms) <= 6 and " known as " not in plan.topic:
+                    fallback = Route("phrase", plan.topic)
+            if not fallback or (not isinstance(error, Missing) and fallback.category != "fulltext"):
+                raise
+            miner_trace.mark(fallback=fallback.category)
+            try:
+                return await self.search(fallback)
+            except Missing:
+                raise error
 
     async def search(self, plan, quota=None):
         topic = plan.topic
-        if plan.category in ("fulltext", "web", "quakes"):
+        if plan.category in ("fulltext", "web", "quakes", "news", "expansion", "phrase"):
             url, params = web.request(plan)
+        elif plan.category == "organization":
+            url, params = reference.API, organization.parameters(topic, plan.intent)
+        elif plan.category == "title":
+            url, params = reference.API, reference.parameters("")
+            del params["titles"]
+            params.update(generator="search", gsrsearch=topic, gsrnamespace=0, gsrlimit=4, exlimit=4)
         elif plan.category in recent.REPOS:
             url, params = recent.endpoint(plan)
         elif plan.category == "dated":
             today = datetime.now(timezone.utc).date()
+            start, _, end = plan.intent.partition("/")
             url, params = WORKS, {"query.title": topic, "rows": 12,
                                   "select": "title,DOI,type,published",
-                                  "filter": f"from-pub-date:{plan.intent},until-pub-date:{today}",
+                                  "filter": f"from-pub-date:{start},until-pub-date:{end or today}",
                                   "sort": "relevance", "order": "desc"}
         elif plan.category == "academic":
             url, params = WORKS, {"query.title": topic, "rows": 8, "select": "title,DOI,type"}
@@ -209,10 +278,12 @@ class PublicSearch:
             url, params = rates.URL, {}
         elif plan.category == "reference":
             url, params = reference.API, reference.parameters(topic)
-        elif plan.category in ("country", "region", "income"):
+        elif plan.category in ("country", "region", "income", "indicator"):
             url, params = BANK, {"format": "json", "per_page": 400}
-        else:
+        elif plan.category in ("current", "technical"):
             url, params = PYPI + normalize(topic) + "/json", {}
+        else:
+            raise Missing
         key = plan
         if key in self.cache:
             expires, answer = self.cache[key]
@@ -223,13 +294,61 @@ class PublicSearch:
                         raise Missing
                     return answer[1]
                 return answer
+        if plan.category == "indicator":
+            if self.countries_until <= time.monotonic():
+                countries = await self.fetch(plan, url, params)
+                records.country(topic, countries, Missing, Unsupported)
+                self.countries = countries
+                self.countries_until = time.monotonic() + 600
+            code = records.country(topic, self.countries, Missing, Unsupported)["id"]
+            if not re.fullmatch("[A-Z]{3}", code):
+                raise Missing
+            metric, year = plan.intent.split("/")
+            url = f"{BANK}/{code}/indicator/{records.INDICATORS[metric]}"
+            params = {"format": "json", **({"mrnev": 1} if year == "latest" else {"date": year})}
+        data = await self.fetch(plan, url, params, quota)
+        if plan.category == "rates":
+            text, urls, brief, published = rates.quote(topic, data, Missing)
+        elif plan.category == "quakes":
+            text, urls, brief = records.events(data, url, topic, Missing)
+        elif plan.category == "indicator":
+            text, urls, brief = records.indicator(plan, code, data, Missing)
+        elif plan.category == "organization":
+            text, urls, brief = organization.evidence(plan, data, Missing)
+        elif plan.category == "title":
+            pages = [p for p in data.get("query", {}).get("pages", [])
+                     if p["title"].casefold() == topic.casefold()]
+            if len(pages) != 1:
+                raise Missing
+            text, urls, brief = reference.introduction(
+                topic, {"query": {"pages": pages}}, Missing, Unsupported, plan.intent)
+        elif plan.category in ("web", "fulltext", "news", "expansion", "phrase"):
+            text, urls, brief = web.evidence(plan, data, Missing)
+        elif plan.category in recent.REPOS:
+            text, urls, brief = recent.repository(plan, data, Missing)
+        else:
+            text, urls, brief = summarize(plan, data)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=plain_brief(brief))
+        if (plan.category in ("web", "quakes", "news") or not answer.direct
+                or plan.category == "fulltext" and web.NOW.search(topic)):
+            return answer
+        cached = (published, answer) if plan.category == "rates" else answer
+        ttl = 60 if plan.category in (*recent.REPOS, "current", "dated", "organization") else 120
+        self.cache[key] = time.monotonic() + ttl, cached
+        self.cache.move_to_end(key)
+        if len(self.cache) > 48:
+            self.cache.popitem(last=False)
+        return answer
+
+    async def fetch(self, plan, url, params, quota=None):
         host = httpx.URL(url).host
         wait = self.next_read.get(host, 0) - time.monotonic()
         if wait > 1.2:
             raise Paused(math.ceil(wait))
         if wait > 0:
             await asyncio.sleep(wait)
-        self.next_read[host] = time.monotonic() + 1.1
+        self.next_read[host] = time.monotonic() + (5.1 if url == web.NEWS else 1.1)
         async with httpx.AsyncClient(transport=self.transport, timeout=20 if url == WORKS else 8,
                                      trust_env=False, follow_redirects=False,
                                      headers={"User-Agent": "BountySenseAI/1.0 (https://github.com/Golu543/BountySense-AI)",
@@ -269,27 +388,9 @@ class PublicSearch:
                     if len(raw) > (65536 if plan.category == "rates" else 4_000_000):
                         raise ValueError
         data = raw if plan.category == "rates" else json.loads(raw)
-        if plan.category in ("reference", "fulltext") and isinstance(data, dict) and "error" in data:
+        if url == reference.API and isinstance(data, dict) and "error" in data:
             if data["error"].get("code") in ("ratelimited", "maxlag"):
                 self.next_read[host] = time.monotonic() + 60
                 raise Paused(60)
             raise ValueError
-        if plan.category == "rates":
-            text, urls, brief, published = rates.quote(topic, raw, Missing)
-        elif plan.category in ("web", "fulltext", "quakes"):
-            text, urls, brief = web.evidence(plan, data, Missing)
-        elif plan.category in recent.REPOS:
-            text, urls, brief = recent.repository(plan, data, Missing)
-        else:
-            text, urls, brief = summarize(plan, data)
-        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=plain_brief(brief))
-        if plan.category in ("web", "quakes"):
-            return answer
-        cached = (published, answer) if plan.category == "rates" else answer
-        ttl = 60 if plan.category in (*recent.REPOS, "current", "dated") else 120
-        self.cache[key] = time.monotonic() + ttl, cached
-        self.cache.move_to_end(key)
-        if len(self.cache) > 48:
-            self.cache.popitem(last=False)
-        return answer
+        return data

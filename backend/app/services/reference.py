@@ -50,6 +50,8 @@ def introduction(topic, data, missing, unsupported, intent):
     if len(paragraph) > 1400:
         paragraph = paragraph[:1399].rsplit(" ", 1)[0] + "..."
     if not facts.supported(intent, kind, paragraph, title):
+        if intent in ("headquarters", "founded"):
+            raise missing
         raise unsupported("Subject or requested fact unclear. Specify the full name and context.")
     source = f"https://en.wikipedia.org/w/index.php?oldid={revision}"
     answer = (f"{paragraph}\n[1] Wikipedia contributors, {title} (introductory excerpt, "
@@ -74,6 +76,9 @@ def concise_fact(title, intent, paragraph, description):
                 return f"{fact}, {names[1]}."
             return fact + "."
     if intent in ("location", "headquarters"):
+        border = re.search(r"\bon the border (?:of|between) ([A-Z][\w-]+ and [A-Z][\w-]+)\.", first)
+        if border and intent == "location":
+            return f"{label} is on the border of {border[1]}."
         match = re.search(r"\bin (?:the [A-Z][\w-]*(?: [A-Z][\w-]*)* of )?"
                           r"((?:(?:northern|southern|eastern|western|central) )?"
                           r"[A-Z][\w-]*(?: [A-Z][\w-]*)*)(?=[.,]| on | at |$)", first)
@@ -86,7 +91,12 @@ def concise_fact(title, intent, paragraph, description):
             dates = re.findall(facts.DATE, span[0])
             verb = {"birth": "was born", "death": "died", "start": "began", "end": "ended"}[intent]
             day = dates[int(intent in ("death", "end"))]
+            day = day.split(" [")[0]
             return f"{label} {verb} {'in' if day.isdigit() else 'on'} {day}."
+        verb = {"birth": "born", "death": "died"}.get(intent)
+        if verb and (found := re.search(r"\b" + verb + facts.ON_DATE, first, re.I)):
+            day = re.search(facts.DATE, found[0])[0].split(" [")[0]
+            return f"{label} {'was born' if intent == 'birth' else 'died'} {'in' if day.isdigit() else 'on'} {day}."
     if intent == "built":
         match = re.search(r"\bConstruction of (?:the )?" + re.escape(label)
                           + r" (?:began|started|was commenced)[^.]*? on (" + facts.DATE + ")", paragraph, re.I)
@@ -98,10 +108,23 @@ def concise_fact(title, intent, paragraph, description):
         if match:
             value = re.sub(r" \([^)]*\)", "", match[0])
             return f"{label} is {value}."
+    if intent in ("overview", "person"):
+        compact = re.sub(r" \([^()]{1,130}\)", "", first)
+        if len(compact) <= 80 and compact.endswith("."):
+            return compact
+        definition = re.match(r"(?:In [\w ]+, )?((?:[Aa]n? |[Tt]he )?" + re.escape(label)
+                              + r" (?:is|was|are) (?:an? )?[\w -]{3,42}) (?:that|which) ", compact, re.I)
+        if definition and not re.search(r"\b(?:not|never|only)\b", compact, re.I):
+            action = re.match(r"([a-z]+s [a-z ]{2,30}?) (?:written|used|created|found) ", compact[definition.end():])
+            if action and len(definition[1] + action[1]) <= 72:
+                clause = definition[1] + " that " + action[1]
+                return clause[0].upper() + clause[1:] + "."
+            clause = definition[1]
+            return clause[0].upper() + clause[1:] + "."
     if len(first) <= 80 and first.endswith("."):
         return first
     if intent in ("person", "overview") and description:
         short = re.sub(r" \([^()]+\)$", "", description)
         if len(short) > 2 and short.lower() not in ("none", "wikimedia disambiguation page"):
-            return f"{label} is described as {short}."
+            return f"{label} is described as {short.rstrip('.')}."
     return "The cited excerpt gives more detail than fits in one sentence."

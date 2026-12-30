@@ -16,6 +16,15 @@ REPOS = ("release", "commits")
 
 
 def research(text):
+    period = re.fullmatch(r"(.+?) (?:published )?(?:between|from) (20\d\d) (?:and|to) (20\d\d)", text)
+    if period:
+        today = datetime.now(timezone.utc).date()
+        start, end = int(period[2]), int(period[3])
+        base = PAPER.fullmatch(period[1])
+        if (base and not any(base[i] for i in (1, 3, 4)) and start <= end <= today.year
+                and not re.search(r"\b(?:not|without|except|since|after|before|20\d\d)\b", base[2])):
+            return base[2], f"{start}-01-01/{min(today, date(end, 12, 31))}"
+        return None
     match = PAPER.fullmatch(text)
     if not match:
         return None
@@ -43,7 +52,9 @@ def publication(work, start):
         day = date(*parts)
     except (KeyError, ValueError, TypeError):
         return None
-    if start <= day.isoformat() <= datetime.now(timezone.utc).date().isoformat():
+    start, _, end = start.partition("/")
+    today = datetime.now(timezone.utc).date().isoformat()
+    if start <= day.isoformat() <= min(end or today, today):
         return day.isoformat()
 
 

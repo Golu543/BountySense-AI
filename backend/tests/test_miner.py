@@ -183,7 +183,10 @@ def test_mirrors_and_advertised_only(fake):
 
 
 def test_empty(fake):
-    data = call().json()
+    response = call()
+    assert response.status_code == 404
+    data = response.json()
+    assert data["error"]["code"] == "no_evidence"
     assert data["sources"] == [] and "0 unique issues" in data["answer"]
 
 
@@ -271,7 +274,10 @@ def test_upstream_failure(fake, bad, status):
     response = call()
     assert response.status_code == status and "private" not in response.text
     fake.bad = None
-    assert call().status_code == 200
+    fake.items = [issue()]
+    recovered = call()
+    assert recovered.status_code == 200
+    assert fake.items[0]["html_url"] in recovered.json()["sources"]
 
 
 def test_rate_limit_and_readiness(fake):

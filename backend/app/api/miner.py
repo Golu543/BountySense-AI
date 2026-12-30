@@ -95,7 +95,8 @@ async def ready():
     if all(waits):
         return failure(503, "cooldown", "GitHub requests paused.", min(waits))
     return {"status": "degraded" if any(waits) else "ready",
-            "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia", "ecb"],
+            "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia", "ecb", "usgs",
+                          "brave" if public.web_key else "gdelt"],
             "version": app.version}
 
 
@@ -109,7 +110,7 @@ class MinerJSON(JSONResponse):
 
 @app.post("/miner/v1/search", response_model=SearchAnswer, response_class=MinerJSON)
 async def search(body: SearchRequest):
-    """Search GitHub leads, Crossref titles, World Bank capitals PyPI metadata or encyclopedia introductions."""
+    """Retrieve cited public facts or a bounded GitHub opportunity review."""
     return await run_search(body)
 
 
@@ -142,10 +143,18 @@ async def run_search(body):
             if plan is None:
                 return report(await provider.github.search(body))
             if plan.category in REPOS:
-                return await public.search(plan, provider.github.quota)
-            if not github:
-                return await public.search(plan)
-            return await provider.search(body.query)
+                answer = await public.search(plan, provider.github.quota)
+            elif not github:
+                answer = await public.resolve(plan)
+            else:
+                answer = await provider.search(plan.topic)
+            if not answer.sources:
+                miner_trace.mark(rejection="no_evidence")
+                return MinerJSON({**answer.model_dump(), "error": {"code": "no_evidence",
+                                  "message": "No public records could be cited."}}, status_code=404)
+            if not answer.direct:
+                raise Missing
+            return answer
     except Missing:
         return failure(404, "no_evidence", "No matching public record verified.")
     except Busy:

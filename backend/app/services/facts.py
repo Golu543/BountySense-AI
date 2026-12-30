@@ -138,6 +138,9 @@ def supported(intent, kind, text, title=""):
     if intent in ("start", "end") and kind != "person":
         if re.match(subject + rf"(?:, [^()]+)? \(?{RANGE}", lead, re.I):
             return True
+    if intent == "founded" and kind == "organization":
+        if re.match(subject + r" is (?:an? )?[\w -]{1,60} (?:founded|established) (?:in|on) " + DATE, lead, re.I):
+            return True
     direct = rf"(?:^|\. ){subject}(?: (?:LLC|Inc))? {VERBS[intent]}{ON_DATE}"
     if re.search(direct, lead, re.I):
         return True

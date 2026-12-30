@@ -38,8 +38,13 @@ def parse(query: str) -> Filters:
     text = " ".join(query.lower().split())
     if not TARGET.search(text):
         raise Unsupported("Only GitHub bounty and issue searches are supported.")
+    # Occupation words describe the intended audience, never eligibility.
+    text = re.sub(r"\b(?:developers?|programmers?)\b", "", text)
+    text = " ".join(text.split())
+    text = re.sub(r"^(?:find|show|list|search for) (?:me )?(?:the )?", "", text)
+    text = re.sub(r"^(?:latest|newest)\b", "recent", text)
+    text = text.replace("past 7 days", "last 7 days").replace("past 24 hours", "last 24 hours")
     window = ""
-    text = re.sub(r"^(?:find|show|list) (?:me )?(?=(?:new|recent) )", "", text)
     period = re.search(r" (?:posted |added |published )?(today|this week|(?:in the )?last (?:24 hours|7 days))[.!?]?$", text)
     if period:
         window = period[1]

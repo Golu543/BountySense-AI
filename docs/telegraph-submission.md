@@ -21,10 +21,27 @@ a routing refusal, ambiguous_evidence a refusal after retrieval, search_limit
 or busy a 429. Fields are restricted to query, body and extra. A false
 upstream_attempted also occurs on cache hits. Never capture raw inputs.
 
-Default search adds [MediaWiki full-text search](https://www.mediawiki.org/wiki/API:Search)
-for eligible public topics and [USGS](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php)
-for global 24-hour counts at magnitude 2.5 or 4.5. Search returns excerpts,
-not independent corroboration. Difficult questions can fail relevance checks.
+The combined host at 55c121d reproduced two answers and three refusals
+before retrieval. The USGS parser only understood magnitude counts,
+keyless search blocked current questions and the strict opportunity
+parser interpreted occupation words as filters. The previous local
+challenge used different prompts and applied the guard only to its first
+five development-app requests. This explains the reproduction, but the
+node's individual questions and causes remain unknown.
+
+Keyless retrieval uses fixed provider hosts. [MediaWiki search](https://www.mediawiki.org/wiki/API:Search)
+can retry a title or phrase once. Leadership answers require an exact
+organization match, a single CEO in the infobox and a revision within
+30 days. A revision date is not independent confirmation of tenure.
+World Bank population and nominal GDP answers specify the observation
+year. [USGS](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php)
+day feeds must be at most 15 minutes old. Events are ordered by occurrence
+and thresholds use unrounded magnitudes. GDELT can supply recent indexed
+headlines subject to upstream availability. Its indexing date is not
+the publication date. This is limited English retrieval under the
+[general web search contract](https://devnode.telegraphprotocol.com/engine/v1/intents/WEB_SEARCH_GENERAL).
+[Mission 09](https://github.com/telegraphprotocol/bounties/issues/197)
+includes web search. Qualification still depends on independent judgment.
 For a separately approved broader search subscription, obtain a
 [Brave Web Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
 key, set a spending cap with the provider, add BRAVE_SEARCH_API_KEY as a
@@ -34,14 +51,12 @@ The client requests five results, never follows result links, requires a
 recent page date for time-sensitive queries and does not cache Brave output.
 Only mock transport was tested. Confirm account terms and snippets rights.
 
-With both provider keys absent and BOUNTYSENSE_DB pointing to a fresh
-temporary path, run `python -m scripts.miner_challenge`. The first five
-prompts use a fresh six-RPM guard. The remaining local ASGI probes measure
-retrieval in isolation. On December 30, 24/32 returned cited responses,
-including two empty partial bounty reviews. Four lacked evidence, two
-failed upstream and two were refused. Median 1.096 seconds. Nine sampled
-sources matched expected facts. Markers and citations cannot certify
-correctness. This is separate from node validation.
+Run `python -m scripts.production_challenge` after building the dashboard.
+It removes both keys from its process, creates a temporary SQLite database,
+runs startup storage checks and calls the combined production app with one
+rolling six-request budget across 5 regressions, 40 frozen questions and
+3 controls. Allow at least seven minutes. Inspect JSON lines for evidence
+and directness. A cited negative review counts as zero opportunities.
 
 ## Reproduce locally
 
@@ -65,7 +80,7 @@ Invoke-RestMethod -Method Post -Uri $uri -ContentType application/json -Body $bo
 
 Check each successful result for a grounded answer, a list of sources and
 one plain brief up to 80 characters. Follow numbered citations before relying
-on a result. Some honest empty GitHub searches have no qualifying sources.
+on a result. A review may only cite exclusions. An uncited scan returns 404.
 A 404 means no verified match, 422 requests clarification or rejects an
 unsupported constraint, 429 means busy or rate limited, and upstream failures
 may return 502, 503 or 504. Respect Retry-After. Queries share one search slot.
@@ -84,7 +99,9 @@ per rolling minute across the service.
 | Latest ECB reference rate of EUR to AUD | Dated ECB reference rate for information only. Reject future publications or those older than three UTC dates, including on cache hits. No live trading quote. |
 
 Public metadata is cached in process for 60 seconds for dated research,
-GitHub repository lookups and version requests, otherwise 120 seconds.
+GitHub repository lookups, organization revisions and version requests,
+otherwise 120 seconds. Country IDs for indicators are reused for ten
+minutes. Live feeds and Brave results bypass the answer cache.
 GitHub issue verification uses its separate SQLite freshness and quota
 controls. Check the oldest timestamp, pending work and incomplete coverage.
 The service is English-first, with constrained requests and no arbitrary
@@ -95,21 +112,35 @@ gives 6,650 km. Report the method and source where figures differ.
 
 ## Evidence and costs
 
-On December 30, 2026 a local ASGI challenge with anonymous public sources
-returned 12 HTTP 200 responses and one expected 422 across 13 sequential
-queries. Eleven supplied factual results. The twelfth was an empty partial
-bounty review (35 issues, four completed checks). Median elapsed time was
-1.116 s, maximum 7.169 s including the refusal. These are point-in-time
-development observations before final parser refinements. They exclude
-network routing and production middleware and do not estimate judge scores.
+On 30 December 2026 the local production challenge used anonymous live
+providers. Results below include targeted reruns after evidence corrections.
+See the JSON output for per-request timestamps and sources. These figures
+exclude Railway network overhead and do not predict evaluator scores.
 
-Examples include [Flask 3.1.3](https://github.com/pallets/flask/releases/tag/3.1.3),
-[a CPython commit](https://github.com/python/cpython/commit/1551d53b490ac639bc0822a0d6ee5402ef724147),
-[solar-cell publication metadata](https://doi.org/10.35429/jea.2026.13.34.2.1.8)
-and [the Mars excerpt](https://en.wikipedia.org/w/index.php?oldid=1386823204).
-The feed and latest results change. Record actual responses and timestamps
-during review. See [the previous evaluation](telegraph-phase153.md) for the
-different 32-query set and simulated capacity. No paid requests were made.
+| Frozen 40 questions | 55c121d | Corrected |
+|---|---:|---:|
+| Relevant cited answers | 18 | 35 |
+| HTTP 200 / 404 / 422 / 504 | 20 / 6 / 14 / 0 | 37 / 1 / 0 / 2 |
+| Pre-retrieval unsupported / upstream timeout | 12 / 0 | 0 / 2 |
+| Median / nearest-rank P95 in ms | 714.5 / 2755 | 926.5 / 8337 |
+| Successful response shape, HTTPS links and sentence length | 20/20 | 37/37 |
+| Direct briefs with substantive answers | 14 | 35 |
+
+The corrected full pass returned 34 factual answers. The table replaces
+case 31 with its fixed count and cases 33 to 37 with the final publication
+and news rerun. Both GDELT calls timed out again. The invention question
+lacked a verified attribution. Neither opportunity search yielded a
+qualifying lead. The baseline also omitted the city name in one capital
+answer. All three controls were refused in both runs.
+
+Separate five-request reproduction improved from two facts to four,
+plus a cited exclusion report for Python. Checked sources included the
+[Microsoft revision](https://en.wikipedia.org/w/index.php?oldid=1393851535),
+[DNS revision](https://en.wikipedia.org/w/index.php?oldid=1393871993),
+[Kenya population](https://api.worldbank.org/v2/country/KEN/indicator/SP.POP.TOTL?date=2022&format=json),
+[USGS event](https://earthquake.usgs.gov/earthquakes/eventpage/aka2026zvjnnz)
+and [Flask release](https://github.com/pallets/flask/releases/tag/3.1.3).
+Feeds, versions and availability change. Recheck before relying on them.
 
 Actual serving cost and protocol price are pending. Over one measured UTC
 window record allocated hosting, CPU, memory, volume, egress and upstream
@@ -130,6 +161,68 @@ and [ECB](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_referen
 under applicable source terms. Linked code, publisher descriptions, papers
 and third-party data retain their respective rights. Review redistribution
 conditions before public serving.
+
+## Verify an approved Railway deployment in Windows PowerShell 5.1
+
+Keep the [Railway volume and launcher settings](deployment-readiness.md#railway-persistent-sqlite-phase-14192).
+One replica uses two CPUs and 1 GB, /data mounted, RAILWAY_RUN_UID=0
+for volume setup only, application UID 10001, BOUNTYSENSE_DB=/data/bountysense/public.sqlite3,
+BOUNTYSENSE_BIND=0.0.0.0 and Railway's PORT. Set BOUNTYSENSE_HOSTS to
+`loving-magic-production.up.railway.app,healthcheck.railway.app,localhost,127.0.0.1`.
+Keep BOUNTYSENSE_SEARCH_RPM=6, BOUNTYSENSE_CHECKS=4, BOUNTYSENSE_PAGES=2,
+BOUNTYSENSE_TTL=600. Leave docs, diagnostics, schema adoption and provider
+keys off for this anonymous check. Verify the active deployment commit
+against the approved SHA in the linked Railway service. The version
+strings on health and readiness cannot identify a commit.
+
+Run from the linked production service in a quiet minute after the prior
+window expires. Stop on errors and honor Retry-After. Check the returned
+facts, dates, links and exclusion reasons by hand.
+
+```powershell
+railway status
+railway deployment list --environment production --limit 3
+$base = 'https://loving-magic-production.up.railway.app'
+$since = [DateTime]::UtcNow.AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+if ((Invoke-RestMethod "$base/health").status -ne 'ok') { throw 'Health failed' }
+if ((Invoke-RestMethod "$base/ready").status -ne 'ready') { throw 'Check quotas' }
+$questions = @(
+  'What is the latest version of FastAPI?',
+  'What is the latest release of pallets/flask?',
+  'What are the latest earthquakes reported by USGS?',
+  'Who is the current CEO of Microsoft?',
+  'Find recent Python developer bounties'
+)
+foreach ($q in $questions) {
+  $json = @{query=$q} | ConvertTo-Json -Compress
+  try {
+    $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/miner/v1/search" `
+      -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 40
+  } catch {
+    if ($_.Exception.Response) {
+      Write-Warning ("Retry-After " + $_.Exception.Response.Headers['Retry-After'])
+    }
+    throw
+  }
+  $d = $r.Content | ConvertFrom-Json
+  if ($r.Headers['Content-Type'] -notmatch 'charset=utf-8' -or
+      (($d.PSObject.Properties.Name | Sort-Object) -join ',') -ne 'answer,brief,sources' -or
+      !$d.answer -or !$d.sources.Count -or $d.brief -notmatch '^[^!?\r\n]{1,79}\.$' -or
+      $d.brief -match '\.\s') { throw 'Invalid response' }
+  [PSCustomObject]@{Utc=[DateTime]::UtcNow.ToString('o'); Id=$r.Headers['X-Request-ID']
+    Brief=$d.brief; Answer=$d.answer; Evidence=($d.sources -join ', ')} | Format-List
+  Start-Sleep -Seconds 12
+}
+$until = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+railway logs --environment production --since $since --until $until --filter miner_request --json
+Invoke-RestMethod 'https://devnode.telegraphprotocol.com/api/miners/7843/validation' | ConvertTo-Json -Depth 6
+```
+
+Use [timestamped service logs](https://docs.railway.com/cli/logs) in a
+private terminal. Correlate each ID, status, route, fallback if present,
+upstream flag and elapsed time. Allow the rolling window to clear before
+sandbox checks. The documented dashboard validation POST previously
+returned 405. Verify the dashboard result directly.
 
 ## Registration and MCP evidence
 
@@ -154,7 +247,9 @@ conditions before public serving.
    with one slot per minute left for other callers) and HTTP 429 Retry-After
    handling before revalidation. If the node cannot respect that budget,
    pause the update. Keep public and upstream protections enabled.
-4. After explicit approval use the owner updateMiner flow for ID 7843 per
+4. For [registration 7843](https://anjoman.ai/docs/miners/miner-registration),
+   require fresh production evidence and compatible pacing before any
+   resubmission. After explicit approval use the owner updateMiner flow per
    [validation rules](https://anjoman.ai/docs/miners/miner-validation).
    Confirm identity, payout address, exact intent, price, network, gas and bond.
    Save pinned YAML URL, SHA-256, transaction and registration ID separately.
