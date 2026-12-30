@@ -45,15 +45,31 @@ def test_offline_yaml_contract_subset():
     path = Path(__file__).parents[2] / "config/telegraph-miner.draft.yaml"
     config = json.loads(path.read_text(encoding="utf-8"))
     assert set(config) == {"version", "kind", "slug", "name", "base_url", "protocol",
-                           "description", "rate_limit_per_sec", "endpoints", "semantics"}
+                           "description", "rate_limit_per_sec", "endpoints", "semantics",
+                           "input_schema", "output_schema", "intent_mapping"}
     assert config["kind"] == "miner" and config["version"] == "1"
     assert config["slug"] == "bountysense-dev-research-g543" and config["base_url"] == "https://loving-magic-production.up.railway.app"
     endpoint, = config["endpoints"]
     assert set(endpoint) == {"path", "external_path", "method", "intents", "description", "params"}
-    assert endpoint["method"] == "POST" and endpoint["path"].startswith("/")
+    assert endpoint["method"] == "POST" and endpoint["path"] == "/search"
+    assert endpoint["external_path"] == "/miner/v1/search"
+    assert config["intent_mapping"] == {"WEB_SEARCH_GENERAL": {
+        "endpoint": endpoint["path"],
+        "input": {"query": {"from": "query"}},
+        "output": {field: {"path": field} for field in ("answer", "sources", "brief")},
+    }}
     spec = miner.app.openapi()
     assert "post" in spec["paths"][endpoint["external_path"]]
     schema = spec["components"]["schemas"]
+    for key, model in (("input_schema", "SearchRequest"), ("output_schema", "SearchAnswer")):
+        declared, actual = config[key], schema[model]
+        assert declared["type"] == actual["type"] == "object"
+        assert declared["additionalProperties"] is actual["additionalProperties"] is False
+        assert set(declared["properties"]) == set(declared["required"]) == set(actual["required"])
+        for name, field in declared["properties"].items():
+            expected = actual["properties"][name]
+            for constraint in ("type", "items", "minLength", "maxLength"):
+                assert field.get(constraint) == expected.get(constraint)
     assert schema["SearchRequest"]["required"] == ["query"]
     assert set(schema["SearchAnswer"]["required"]) == {"answer", "sources", "brief"}
     assert schema["SearchAnswer"]["properties"]["brief"]["maxLength"] == 80
