@@ -59,7 +59,9 @@ def test_supported(monkeypatch, query, title, text, description):
 def test_draft():
     data = json.loads(Path("config/telegraph-miner.draft.yaml").read_text())
     assert re.fullmatch(r"bountysense-[a-z0-9-]+", data["slug"])
-    assert 0 < data["rate_limit_per_sec"] * 60 <= 6
+    cap = data["rate_limit_per_sec"]
+    assert type(cap) is int and cap == 1
+    assert "six searches per minute" in data["endpoints"][0]["description"]
 
 
 @pytest.mark.parametrize("days", [0, 5, -1])

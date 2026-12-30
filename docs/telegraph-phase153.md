@@ -43,12 +43,10 @@ none of these prompts. Median and p95 latency were 1086 and 1578 ms.
 
 The slug bountysense-dev-research-g543 is a candidate only. Verify lifetime
 availability and ownership before use. Review the [official YAML guide](https://anjoman.ai/docs/miners/yaml-config).
-It defines a node-side request cap and does not specify fractional support.
-The draft proposes 0.08 requests per second, one request every 12.5 seconds
-if evenly paced. Check parser acceptance and actual pacing in the official
-sandbox before registration. Stop if rejected, rounded, treated as unlimited
-or bursty. Do not round up or disable the limit. Require a compatible
-upstream pacing mechanism first.
+The dashboard rejected fractional rates. The corrected draft uses integer
+1 as the node-side peak. Production still shares six searches per rolling
+minute. See the [registration gate](telegraph-submission.md#registration-and-mcp-evidence)
+before signing.
 
 Local production Guard with the default six searches per rolling minute,
 mock provider and simulated clock admitted 6/12 at one-second intervals

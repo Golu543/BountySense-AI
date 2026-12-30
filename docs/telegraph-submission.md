@@ -104,14 +104,15 @@ conditions before public serving.
    The earlier lookup returned miner not found. No reservation is held.
 3. In [Earn](https://anjoman.ai/dashboard/earn) use the pre-registration
    sandbox with the [draft](../config/telegraph-miner.draft.yaml).
-   Validate the exact bytes, inspect any normalized configuration and confirm
-   the node interprets 0.08 as a positive fractional cap. Require observed
-   spacing of at least 12.5 seconds without bursts using a supported test
-   facility, or obtain authoritative operator confirmation before signing.
-   [The YAML guide](https://anjoman.ai/docs/miners/yaml-config) does not
-   establish fractional support. If rejected, truncated, rounded or untestable,
-   stop and resolve supported pacing. Zero disables the cap. Never raise the
-   server limit to work around a failed check.
+   The dashboard requires an integer. Revalidate the exact draft with
+   `rate_limit_per_sec: 1`, the smallest positive node-side cap in whole
+   requests per second. [Zero disables the cap](https://anjoman.ai/docs/miners/yaml-config).
+   This peak cannot sustain one request every second. The production guard
+   shares six searches per rolling minute across all callers, including
+   cache hits. Confirm supported pacing (e.g. 12 seconds between requests
+   with one slot per minute left for other callers) and HTTP 429 Retry-After
+   handling before registration. If the node cannot respect that budget,
+   pause registration. Keep public and upstream protections enabled.
 4. Only after explicit approval follow the [registration guide](https://anjoman.ai/docs/miners/miner-registration).
    Confirm identity, payout address, exact intent, price, network, gas and bond.
    Save pinned YAML URL, SHA-256, transaction and registration ID separately.

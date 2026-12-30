@@ -6,13 +6,13 @@
   "protocol": "generic",
   "description": "GitHub opportunities, releases and commits, Wikipedia facts, dated ECB rates, PyPI releases, dated Crossref titles and World Bank records. Limited topic coverage.",
   "base_url": "https://loving-magic-production.up.railway.app",
-  "rate_limit_per_sec": 0.08,
+  "rate_limit_per_sec": 1,
   "endpoints": [
     {
       "path": "/search",
       "external_path": "/miner/v1/search",
       "method": "POST",
-      "description": "Find GitHub bounties by skill and issue creation window, latest release or recent commits for owner/repo, PyPI version, dated papers, country records, ECB reference rates or encyclopedia facts. Shared service limit of six searches per minute.",
+      "description": "Find GitHub bounties by skill and issue creation window, latest release or recent commits for owner/repo, PyPI version, dated papers, country records, ECB reference rates or encyclopedia facts. Peak 1 request per second, shared limit of six searches per minute. Respect HTTP 429 Retry-After.",
       "intents": ["WEB_SEARCH_GENERAL"],
       "params": {
         "body": {

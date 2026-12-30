@@ -114,6 +114,33 @@ def test_shared_limit_and_reset(site, monkeypatch):
     assert request(app, "/miner/v1/search", "POST", json={}).status_code == 422
 
 
+@pytest.mark.parametrize("interval,total,accepted", [(1, 120, 12), (12, 10, 10)])
+def test_miner_sustained_capacity(site, monkeypatch, interval, total, accepted):
+    from backend.app.services.public_search import PublicSearch
+
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        return httpx.Response(200, json={"info": {"name": "pip", "version": "25.1", "yanked": False}})
+
+    monkeypatch.setattr(miner, "public", PublicSearch(httpx.MockTransport(upstream)))
+    monkeypatch.delenv("BOUNTYSENSE_SEARCH_RPM", raising=False)
+    monkeypatch.setattr(production, "monotonic", lambda: now)
+    now = 0
+    app = production.create_app(site)
+    successes = 0
+    for now in range(0, total * interval, interval):
+        result = request(app, "/miner/v1/search", "POST", json={"query": "Latest PyPI version of pip"})
+        if result.status_code == 429:
+            assert result.headers["retry-after"] == str(60 - now % 60)
+        else:
+            assert result.status_code == 200
+            successes += 1
+    assert successes == accepted
+    assert len(calls) == 1  # Only the guard clock advances. Cache hits consume budget too.
+
+
 def test_hosts_and_origins(site):
     app = production.create_app(site)
     assert request(app, "/", headers={"Host": "unexpected.invalid"}).status_code == 400
