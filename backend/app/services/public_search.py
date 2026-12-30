@@ -47,10 +47,13 @@ def route(query):
         return Route("country", match[1])
     if match := re.fullmatch(r"(?:what is |describe |look up )(?:the )?(?:python|pypi) package " + PACKAGE, text):
         return Route("technical", match[1])
-    if match := re.fullmatch(r"(?:what is (?:the )?)?(?:latest|current) (?:stable )?(?:pypi )?version of "
-                             + PACKAGE + r"(?: on pypi)?", text):
-        if text.endswith(" on pypi") or "pypi version of " in text:
-            return Route("current", match[1], "stable" if "stable " in text else "overview")
+    version = re.fullmatch(
+        r"(?:what(?: is|'s) (?:the )?)?(latest|current) (stable )?(pypi )?version of "
+        r"((?:the )?(?:python|pypi) package )?" + PACKAGE + r"( on pypi)?", text)
+    if version:
+        adjective, stable, registry, package, name, suffix = version.groups()
+        if adjective == "latest" or registry or package or suffix:
+            return Route("current", name, "stable" if stable else "overview")
     if match := re.fullmatch(r"(?:(?:find|list|show) )?(?:academic |research )?(?:papers|studies) "
                              r"(?:on|about) ([a-z][a-z0-9 -]{2,75})", text):
         if not re.search(r"\b(?:latest|recent|since|before|after|today|not|except|without|20\d\d)\b", match[1]):
@@ -110,7 +113,7 @@ def summarize(plan, data):
             raise ValueError
         label = {"country": "capital", "income": "income group", "region": "region"}[plan.category]
         sentence = f"The World Bank lists {clean(capital)} as the {label} of {topic.title()}."
-        return sentence, [f"{BANK}/{code}?format=json"], sentence
+        return sentence, [f"{BANK}/{code}?format=json"], f"The {label} of {topic.title()} is {capital}."
     if plan.category in ("technical", "current"):
         info = data["info"]
         if normalize(info["name"]) != normalize(topic) or info["yanked"] is not False:
@@ -125,7 +128,8 @@ def summarize(plan, data):
         answer = sentence
         if plan.category == "technical":
             answer += " Publisher description: " + clean(info["summary"], 600)
-        return answer, [f"https://pypi.org/project/{topic}/"], sentence
+        brief = sentence if len(sentence) <= 80 else f"The PyPI version is {version}."
+        return answer, [f"https://pypi.org/project/{topic}/"], brief
     required = set(re.findall("[a-z0-9]+", topic)) - {"a", "an", "of", "the", "and", "in", "for", "on"}
     if not required:
         raise Unsupported("A substantive research topic is required.")
@@ -160,7 +164,7 @@ def summarize(plan, data):
     answer = "Crossref title matches (metadata only, findings not evaluated):\n"
     answer += "\n".join(f"[{i}] {title}" for i, (_, title) in enumerate(chosen, 1))
     return answer, ["https://doi.org/" + quote(doi, safe="/") for doi, _ in chosen], (
-        f"Crossref returned {len(chosen)} matching research records.")
+        f"{len(chosen)} paper {'title matches' if len(chosen) == 1 else 'titles match'} the search.")
 
 
 class PublicSearch:

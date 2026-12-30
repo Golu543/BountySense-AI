@@ -177,7 +177,7 @@ def create_app(dist=DIST):
     api.post("/v1/search")(advanced.base.search)
     api.post("/v2/search")(advanced.advanced)
     api.get("/ready")(miner.ready)
-    api.post("/miner/v1/search", response_model=miner.SearchAnswer)(miner.search)
+    api.post("/miner/v1/search", response_model=miner.SearchAnswer, response_class=miner.MinerJSON)(miner.search)
     api.post("/v3/opportunities")(miner.opportunities)
     app.include_router(api)
     app.include_router(api, prefix="/api", include_in_schema=False)

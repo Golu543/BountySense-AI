@@ -56,5 +56,52 @@ def introduction(topic, data, missing, unsupported, intent):
               "whitespace normalized, CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0/).")
     if intent in ("height", "length", "moons"):
         answer += "\nSource-reported quantity. Counts and measurement conventions may vary."
+    return answer, [source], concise_fact(title, intent, paragraph, description)
+
+
+def concise_fact(title, intent, paragraph, description):
+    """Condense only after subject and relationship validation."""
     label = title.split(" (", 1)[0]
-    return answer, [source], f"Wikipedia provides an overview of {label}."
+    first = re.split(r"(?<=[.!?])\s", paragraph, maxsplit=1)[0]
+    if intent == "moons":
+        planet = label[9:]
+        count = re.search(facts.COUNT, first, re.I)
+        if count:
+            fact = f"{planet} has {count[0].lower()}"
+            names = re.fullmatch(r"The .+? moons of " + re.escape(planet)
+                                 + r" are ([A-Z][\w-]+ and [A-Z][\w-]+)\.", first)
+            if names and len(fact + names[1]) <= 77:
+                return f"{fact}, {names[1]}."
+            return fact + "."
+    if intent in ("location", "headquarters"):
+        match = re.search(r"\bin (?:the [A-Z][\w-]*(?: [A-Z][\w-]*)* of )?"
+                          r"((?:(?:northern|southern|eastern|western|central) )?"
+                          r"[A-Z][\w-]*(?: [A-Z][\w-]*)*)(?=[.,]| on | at |$)", first)
+        if match:
+            verb = "is headquartered" if intent == "headquarters" else "is"
+            return f"{label} {verb} in {match[1]}."
+    if intent in ("birth", "death", "start", "end"):
+        span = re.search(facts.RANGE, paragraph[:400])
+        if span:
+            dates = re.findall(facts.DATE, span[0])
+            verb = {"birth": "was born", "death": "died", "start": "began", "end": "ended"}[intent]
+            day = dates[int(intent in ("death", "end"))]
+            return f"{label} {verb} {'in' if day.isdigit() else 'on'} {day}."
+    if intent == "built":
+        match = re.search(r"\bConstruction of (?:the )?" + re.escape(label)
+                          + r" (?:began|started|was commenced)[^.]*? on (" + facts.DATE + ")", paragraph, re.I)
+        if match:
+            return f"Construction of {label} began on {match[1]}."
+    if intent in ("length", "height"):
+        match = re.search(facts.DISTANCE + r"(?: \([^)]{1,55}\))? (?:high|tall|long|above sea level)\b",
+                          paragraph, re.I)
+        if match:
+            value = re.sub(r" \([^)]*\)", "", match[0])
+            return f"{label} is {value}."
+    if len(first) <= 80 and first.endswith("."):
+        return first
+    if intent in ("person", "overview") and description:
+        short = re.sub(r" \([^()]+\)$", "", description)
+        if len(short) > 2 and short.lower() not in ("none", "wikimedia disambiguation page"):
+            return f"{label} is described as {short}."
+    return "The cited excerpt gives more detail than fits in one sentence."

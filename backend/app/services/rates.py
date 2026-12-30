@@ -38,4 +38,4 @@ def quote(pair, raw, missing):
     result = values[target] / values[base]
     brief = f"ECB reference for {stamp}: 1 {base} = {result:.8g} {target}."
     return (brief + "\n[1] Calculated from dated ECB euro rates for information only. "
-            "This is not a live trading quote.", [URL], f"ECB reference rates dated {stamp} were used.", stamp)
+            "This is not a live trading quote.", [URL], f"On {stamp} the ECB rate was 1 {base} = {result:.8g} {target}.", stamp)

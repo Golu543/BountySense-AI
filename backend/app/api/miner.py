@@ -96,7 +96,15 @@ async def ready():
             "version": app.version}
 
 
-@app.post("/miner/v1/search", response_model=SearchAnswer)
+class MinerJSON(JSONResponse):
+    """Windows PowerShell 5.1 otherwise falls back to the system code page."""
+
+    def init_headers(self, headers=None):
+        super().init_headers(headers)
+        self.headers["content-type"] = "application/json; charset=utf-8"
+
+
+@app.post("/miner/v1/search", response_model=SearchAnswer, response_class=MinerJSON)
 async def search(body: SearchRequest):
     """Search GitHub leads, Crossref titles, World Bank capitals PyPI metadata or encyclopedia introductions."""
     return await run_search(body)

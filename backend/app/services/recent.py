@@ -55,6 +55,13 @@ def endpoint(plan):
     return url + "/commits", {"since": since.isoformat(timespec="seconds"), "per_page": 5}
 
 
+def release_brief(repo, tag):
+    sentence = f"The latest GitHub release of {repo} is {tag}."
+    if len(sentence) > 80:
+        sentence = f"The latest release is {tag}."
+    return sentence
+
+
 def repository(plan, data, missing):
     base = "https://github.com/" + plan.topic
     now = datetime.now(timezone.utc)
@@ -71,7 +78,7 @@ def repository(plan, data, missing):
             raise missing
         return (f"GitHub marks {tag} as the latest release of {plan.topic}, published "
                 f"{published.isoformat()} [1]. Check the release notes for compatibility.",
-                [url], "GitHub identified the latest published release.")
+                [url], release_brief(plan.topic, tag))
     if not isinstance(data, list) or len(data) > 5:
         raise ValueError
     lines, urls = [], []
@@ -89,4 +96,4 @@ def repository(plan, data, missing):
     if not urls:
         raise missing
     return (f"Default branch of {plan.topic}, sampled commits in the last seven days:\n"
-            + "\n".join(lines), urls, "GitHub shows recent default branch activity.")
+            + "\n".join(lines), urls, f"The sampled default branch includes commit {lines[0].split()[1]}.")

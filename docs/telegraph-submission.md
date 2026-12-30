@@ -107,7 +107,10 @@ conditions before public serving.
    The dashboard requires an integer. Revalidate the exact draft with
    `rate_limit_per_sec: 1`, the smallest positive node-side cap in whole
    requests per second. [Zero disables the cap](https://anjoman.ai/docs/miners/yaml-config).
-   This peak cannot sustain one request every second. The production guard
+   Sandbox schema acceptance does not guarantee sustained capacity.
+   At one request per second, a fresh six-request budget is exhausted in
+   six calls. The seventh request receives HTTP 429 until the oldest call
+   leaves the rolling window. The production guard
    shares six searches per rolling minute across all callers, including
    cache hits. Confirm supported pacing (e.g. 12 seconds between requests
    with one slot per minute left for other callers) and HTTP 429 Retry-After

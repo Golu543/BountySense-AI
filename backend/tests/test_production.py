@@ -99,6 +99,17 @@ def test_body_and_media_type(site):
     assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_profile"
 
 
+@pytest.mark.parametrize("prefix", ["", "/api"])
+def test_miner_utf8(site, prefix, monkeypatch):
+    async def public_lookup(plan):
+        return miner.SearchAnswer(answer="Caf\u00e9", brief="Caf\u00e9.", sources=[])
+    monkeypatch.setattr(miner.public, "search", public_lookup)
+    response = request(production.create_app(site), prefix + "/miner/v1/search", "POST",
+                       json={"query": "Define coffee"})
+    assert response.headers.get_list("content-type") == ["application/json; charset=utf-8"]
+    assert "Caf\u00e9".encode("utf-8") in response.content
+
+
 def test_shared_limit_and_reset(site, monkeypatch):
     monkeypatch.setenv("BOUNTYSENSE_SEARCH_RPM", "2")
     clock = [100]
