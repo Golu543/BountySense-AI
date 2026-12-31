@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from .. import miner_trace
-from . import reference, web_evidence, web_facts
+from . import reference, web_evidence, web_facts, web_updates
 from .search_policy import NOW, VOLATILE, YEAR, dated, safe_link, sensitive, window
 from .telegraph import plain_brief
 
@@ -128,13 +128,13 @@ def documents(plan, data, stats):
                 continue
             if plan.category == "tavily":
                 label = "Search excerpt via Tavily" + (" dated " + stamp if stamp else "")
-                yield index, row["url"], row.get("title"), row["content"], label
+                yield index, row["url"], row.get("title"), row["content"], label, stamp
                 continue
             label = "Web search excerpt via Brave" + (" dated " + stamp if stamp else "")
             extra = row.get("extra_snippets")
             excerpts = [row.get("description"), *(extra[:5] if isinstance(extra, list) else [])]
             for excerpt in excerpts:
-                yield index, row["url"], row.get("title"), excerpt, label
+                yield index, row["url"], row.get("title"), excerpt, label, stamp
         else:
             rev = row.get("lastrevid")
             if (row.get("ns") != 0 or type(rev) is not int or rev < 1
@@ -143,7 +143,7 @@ def documents(plan, data, stats):
                 continue
             yield (index, f"https://en.wikipedia.org/w/index.php?oldid={rev}", row.get("title"), row.get("extract"),
                    "Wikipedia contributors, excerpt with normalized spacing, CC BY-SA 4.0 "
-                   "https://creativecommons.org/licenses/by-sa/4.0/")
+                   "https://creativecommons.org/licenses/by-sa/4.0/", "")
 
 
 def evidence(plan, data, missing):
@@ -169,6 +169,8 @@ def evidence(plan, data, missing):
     tokens = terms(plan.topic)
     stats = miner_trace.retrieval(plan.category)
     request = web_facts.intent(plan.topic)
+    software = web_updates.release_query(plan.topic)
+    research = web_updates.research_query(plan.topic)
     causal = plan.topic.startswith(("why ", "what causes "))
     abbreviation = acronym(plan.topic)
     if causal:
@@ -180,7 +182,8 @@ def evidence(plan, data, missing):
     denials = []
     rejected = stats["rejected"]
     normalized = set()
-    for index, url, title, excerpt, label in documents(plan, data, stats):
+    newest_release = ""
+    for index, url, title, excerpt, label, stamp in documents(plan, data, stats):
         title = web_evidence.clean(title)
         cleaned = web_evidence.clean(excerpt)
         if not cleaned:
@@ -196,12 +199,23 @@ def evidence(plan, data, missing):
             title = ""
         normalized.add(index)
         stats["results_normalized"] = len(normalized)
-        for sentence, context in web_evidence.sentences(cleaned):
+        passages = list(web_evidence.passages(excerpt))
+        if software:
+            if re.search(r"\b(?:withdrawn|yanked|not (?:yet )?(?:released|available)|cancelled)\b", cleaned, re.I):
+                rejected["withdrawn"] += 1
+                continue
+            # Titles and Markdown release headings are individually attributable.
+            labels = dict.fromkeys([title, *(p[0] for p in passages)])
+            passages.extend(("", t, "", None) for t in labels if t)
+        publication = web_updates.publication(research, title, cleaned, terms) if research else None
+        if publication:
+            passages.append(("", title, "", None))
+        for heading, sentence, context, cells in passages:
             stats["candidate_sentences"] += 1
             if not 8 <= len(sentence) <= 450 or sentence.endswith(("?", "!")):
                 rejected["fragment"] += 1
                 continue
-            if web_evidence.UNSAFE.search(sentence):
+            if web_evidence.UNSAFE.search(sentence) or web_evidence.UNSAFE.search(heading):
                 if request and web_facts.disputes(request, sentence):
                     denials.append(sentence.casefold())
                 rejected["unsafe_or_uncertain"] += 1
@@ -217,11 +231,19 @@ def evidence(plan, data, missing):
                     rejected["date"] += 1
                     continue
 
-            if request:
-                # A complete bound predicate is stronger than shared keywords.
-                fact = web_facts.bind(request, plan.topic, sentence, context)
+            if cells and not request:
+                rejected["table"] += 1
+                continue
+            if software or request or (publication and sentence == title):
+                if software:
+                    fact = web_updates.release(software, sentence, url)
+                elif request:
+                    fact = (web_facts.table_fact(request, heading, cells) if cells else
+                            web_facts.bind(request, plan.topic, sentence, context, heading))
+                else:
+                    fact = publication
                 if not fact:
-                    rejected["relationship"] += 1
+                    rejected["release" if software else "relationship"] += 1
                     continue
                 sentence = fact.statement.removesuffix(".") + "."
                 claim = fact.value
@@ -244,6 +266,16 @@ def evidence(plan, data, missing):
                 claim = web_evidence.numeric_claim(plan.topic, sentence)
                 brief = concise(sentence, tokens, causal)
 
+            # Different dated software announcements describe successive releases.
+            # Within the newest day, incompatible versions still fail closed.
+            if software:
+                if not stamp or stamp < newest_release:
+                    rejected["superseded_or_undated"] += 1
+                    continue
+                if stamp > newest_release:
+                    newest_release = stamp
+                    matches.clear()
+                    claims.clear()
             # A conflicting assertion matters even when it cannot fit a brief.
             if claim:
                 claims.add(claim)
@@ -253,7 +285,9 @@ def evidence(plan, data, missing):
             rank = (score, web_evidence.authority(url, tokens), brief == sentence)
             if url not in matches or rank > matches[url][0]:
                 matches[url] = rank, sentence, label, brief
-    if len(claims) > 1 or any(claim in denial for claim in claims for denial in denials):
+    individuals = {person for claim in claims for person in (claim if isinstance(claim, frozenset) else [claim])}
+    if not web_facts.consistent(claims, request) or any(
+            person in denial for person in individuals for denial in denials):
         rejected["conflict"] += 1
         raise Conflict
     if not matches:
@@ -269,9 +303,10 @@ def general_sentence(topic, sentence, tokens, causal, abbreviation):
             r"\b(?:because|due to|caused by|occurs? when|result(?:s|ing)? from|owing to|explained by)\b",
             sentence, re.I):
         return None
-    if re.match(r"how (?:do|does|did|can|is|are) ", topic) and not re.search(
+    if (re.match(r"how (?:do|does|did|can|is|are) ", topic)
+            and not web_evidence.COMPARISON.search(topic) and not re.search(
             r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)",
-            sentence, re.I):
+            sentence, re.I)):
         return None
     if topic.startswith("which ") and len(tokens) == 2:
         noun, adjective = tokens

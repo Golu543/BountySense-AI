@@ -34,12 +34,12 @@ ALIASES = {word: key for key, forms in ROLES.items() for group in forms for word
 PLACES = {
     "headquarters": r"(?:is (?:headquartered|based)|has its headquarters|has its head office) in",
     "location": r"(?:is(?: located| situated)?|lies|stands|sits) (?:in|near|on|along|at)",
-    "venue": r"(?:was held|took place|occurred) (?:in|at)",
+    "venue": r"(?:was held|were held|took place|occurred) (?:in|at)",
 }
 EVENTS = {
     "begin|start": "began|started|broke out|commenced",
     "end|conclude": "ended|concluded|came to an end",
-    "occur|take place|happen|held": "occurred|took place|happened|was held",
+    "occur|take place|happen|held": "occurred|took place|happened|was held|were held",
     "founded|established": "was founded|was established|was incorporated",
     "created": "was created",
     "designed": "was designed",
@@ -83,6 +83,10 @@ class Intent:
 def intent(text):
     if pair := relationship(text):
         return Intent("actor", pair[1], ALIASES.get(pair[0], pair[0]))
+    keyword = re.fullmatch(r"(.+?) (architect|designer|author|inventor|founder|headquarters)", text)
+    if keyword:
+        kind = "place" if keyword[2] == "headquarters" else "actor"
+        return Intent(kind, keyword[1], ALIASES.get(keyword[2], keyword[2]))
     event_place = re.fullmatch(r"where (?:was|did) (?:the )?(.+?) (?:held|take place|occur)", text)
     if event_place:
         return Intent("place", event_place[1], "venue")
@@ -99,7 +103,7 @@ def intent(text):
 @dataclass(frozen=True)
 class Fact:
     statement: str
-    value: str
+    value: str | frozenset[str]
     short: str
     strength: int = 3
 
@@ -237,7 +241,7 @@ def bind_actor(key, target, clause, question):
 
 def location_name(value):
     parts = value.replace(",", "").split()
-    if parts[0] in {"the", "northern", "southern", "eastern", "western", "central"}:
+    if parts and parts[0] in {"the", "northern", "southern", "eastern", "western", "central"}:
         parts = parts[1:]
     if not parts:
         return False
@@ -245,7 +249,116 @@ def location_name(value):
                for i, word in enumerate(parts))
 
 
-def bind(request, question, sentence, previous):
+def actor_fact(subject, verb, people, strength):
+    """Render only the bound clause. Completion and opening credits stay separate."""
+    if not all(people) or len(people) > 2:
+        return None
+    actor = " and ".join(people)
+    subject = subject[:1].upper() + subject[1:]
+    statement = f"{subject} was {verb.lower()} by {actor}."
+    claim = frozenset(person.casefold() for person in people)
+    return Fact(statement, claim, f"It was {verb.lower()} by {actor}.", strength)
+
+
+def heading_subject(target, heading):
+    part = re.split(r"\s+(?:/|\||—|–|-)\s+", heading, maxsplit=1)[0]
+    return part if re.fullmatch(target, part) else None
+
+
+def table_fact(request, heading, cells):
+    """A two-column field must identify both the entity and the requested role."""
+    if not request or not heading:
+        return None
+    subject = heading_subject(entity_pattern(request.subject, "", ""), heading)
+    field, value = cells
+    if not subject:
+        return None
+    if request.kind == "actor" and request.predicate in ROLES:
+        roles, _, passive = ROLES[request.predicate]
+        if not passive or not re.fullmatch(roles, field, re.I):
+            return None
+        # Only remove explicit biographical details, never a second name.
+        actor = re.sub(r", [\w-]+, aged \d+ .*$", "", value)
+        return actor_fact(subject, passive.split("|")[0], [name(actor)], 2)
+    if (request.kind == "place" and field.casefold() == request.predicate
+            and location_name(value)):
+        verb = "is headquartered" if request.predicate == "headquarters" else "is located"
+        statement = f"{subject} {verb} in {value}."
+        return Fact(statement, value.casefold(), statement, 2)
+
+
+def embedded_actor(request, target, clause, heading, previous):
+    """Extract an embedded passive credit with its own subject and bounded arguments."""
+    _, _, passive = ROLES[request.predicate]
+    if not passive or len(re.findall(rf"\b(?:{passive})\b", clause, re.I)) != 1:
+        return None
+    credit = rf"(?P<verb>(?i:{passive})) by (?P<credit>.+)"
+    first = re.fullmatch(credit, clause)
+    strength = 3
+    if first:
+        # Leading participial phrase. Require an explicit following subject
+        # or a definite reference to a building/work named by the heading.
+        match = re.fullmatch(rf"{credit}, (?P<entity>{target}|the (?:building|structure|work|venue)) "
+                             r"(?:is|was|has|stands|opened|became)\b.{1,290}", clause)
+        if not match:
+            return None
+        subject = match["entity"]
+        if not re.fullmatch(target, subject):
+            subject = heading_subject(target, heading)
+            if not subject or previous:
+                return None
+            strength = 2
+    else:
+        match = re.fullmatch(rf"(?P<entity>{target})(?P<description>(?: is | was |, ).{{1,210}}?)?"
+                             rf"(?:, | (?:was|is) ){credit}", clause)
+        if not match:
+            return None
+        subject = match["entity"]
+        description = match["description"] or ""
+        if description and (not description.startswith((" is a ", " is an ", " was a ", " was an "))
+                            or re.search(r"\b(?:of|with|features|contains|beside|near|about|and|by)\b",
+                                         description, re.I)):
+            return None
+    value = match["credit"]
+    # Cut at a new predicate, never at an arbitrary conjunction or comma.
+    value = re.split(r" (?:and|but) (?:was )?(?:completed|opened|built|published|operated|inaugurated) by ",
+                     value, maxsplit=1)[0]
+    value = re.split(r", (?:was|has|is|stands|opened|became) ", value, maxsplit=1)[0]
+    value = re.sub(rf", an? (?:[\w-]+ )?{OCCUPATION},?($| and )", r"\1", value)
+    value = re.sub(r", an? (?:[\w-]+ )?" + OCCUPATION + "$", "", value)
+    if " in " in value:
+        actor, _, place = value.partition(" in ")
+        if not re.fullmatch(r"\d{4}", place) and not location_name(place):
+            return None
+        value = actor
+    people = []
+    for raw in value.split(" and "):
+        # A company name may include an ampersand.
+        if " & " in raw and all(name(piece) for piece in raw.split(" & ")):
+            people.append(raw)
+        else:
+            people.append(name(raw))
+    return actor_fact(subject, match["verb"], people, strength)
+
+
+def consistent(values, request):
+    if len(values) < 2:
+        return True
+    if not request:
+        return False
+    if request.kind == "place":
+        longest = max(values, key=len)
+        return all(longest == v or longest.startswith(v + ", ") for v in values)
+    if request.kind == "event":
+        longest = max(values, key=len)
+        return all(v == longest or (len(v) == 4 and longest.endswith(v)) for v in values)
+    # An explicit joint credit can corroborate an individual credit. Distinct
+    # unconnected names remain a conflict. Never construct a union of names.
+    groups = [v if isinstance(v, frozenset) else frozenset([v]) for v in values]
+    return any(all(group <= candidate for group in groups) for candidate in groups)
+
+
+def bind(request, question, sentence, previous, heading=""):
     """Recognize a complete clause. No search for an arbitrary nearby name or date."""
     key = request.predicate
     target = entity_pattern(request.subject, sentence, previous)
@@ -254,6 +367,11 @@ def bind(request, question, sentence, previous):
     if intro:
         clause = clause[intro.end():]
     strength = 3
+    if not previous and request.kind == "place" and (named := heading_subject(target, heading)):
+        noun = request.subject.split()[-1]
+        if noun in {"agency", "company", "university", "institute", "organization", "bank"}:
+            clause = re.sub(rf"^The {noun} ", lambda _: named + " ", clause)
+            sentence = clause + "."
     if clause.startswith("It "):
         # Resolve only an immediately preceding simple definition. A second
         # named subject or conjunction makes the antecedent ambiguous.
@@ -289,6 +407,9 @@ def bind(request, question, sentence, previous):
         else:
             return None
         return Fact(sentence, date.casefold(), f"The date was {date}.", strength)
+    # Birth/death years can annotate a person, never supply an action date.
+    if not YEAR.search(question):
+        clause = re.sub(r" \(\d{4}\s*[-–]\s*\d{4}\)(?=$|,| )", "", clause)
     actor = bind_actor(key, target, clause, question)
     if actor:
         value = unicodedata.normalize("NFC", actor.casefold())
@@ -297,4 +418,7 @@ def bind(request, question, sentence, previous):
         role = key.upper() if key == "ceo" else key
         verb = "is" if " is " in question or " serves " in question else "was"
         return Fact(sentence, value, f"The {role} {verb} {short}.", strength)
+    if (key in ROLES and key not in {"leader", "owner"} and not YEAR.search(question)
+            and not re.search(r"\b(?:former|candidate|assistant|proposed|actually)\b", clause, re.I)):
+        return embedded_actor(request, target, clause, heading, previous)
     return None

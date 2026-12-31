@@ -117,7 +117,16 @@ Discovery merges overlapping results and schedules timeline checks across reposi
 
 Verification coverage measures public timeline reviews. Search is bounded, GitHub data changes and cached snapshots age. The deterministic query grammar has limited vocabulary. Use structured filters for precise requests. Auto-review requires a click and stops after at most three additional passes, on a stall or on upstream interruption.
 
-The Telegraph-compatible local adapter exposes `answer`, `sources` and `brief` for supported queries. It supports bounded public lookups including GitHub releases and commits, dated research and recent issue discovery. See the [Telegraph reproduction and evidence guide](docs/telegraph-submission.md) and [submission drafts](docs/submission-drafts.md). General web-search qualification, registration, official affiliation and real payment outcomes are unverified.
+The Telegraph-compatible adapter returns `answer`, `sources` and a plain `brief` of up to 80 characters. It checks specialized sources first, then uses Tavily when configured and optionally Brave. Keyless coverage is narrower. Search results can be incomplete, stale or contradictory. A 404 can be the correct response.
+
+Registration 7843 was rejected with 0/5 answered on 30 December 2026. Activation, live validation of this revision and delivery evidence are pending. See the [operator guide and offline results](docs/telegraph-submission.md), [Windows MCP setup](docs/telegraph-mcp.md) and [submission drafts](docs/submission-drafts.md).
+
+After building the dashboard, run the synthetic production-middleware evaluation from the repository root in a clean Python environment. It uses mocked upstream responses and temporary storage.
+
+```powershell
+python -m scripts.evidence_benchmark --subset main
+python -m scripts.evidence_benchmark --subset holdout
+```
 
 ## Privacy and security
 

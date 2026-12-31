@@ -44,7 +44,8 @@ def clean(value):
     value = unicodedata.normalize("NFC", html.unescape(value))
     if any(unicodedata.category(c) in {"Cf", "Cs", "Cc"} and not c.isspace() for c in value):
         return ""
-    value = re.sub(r"</?(?:strong|em|b)>|\*\*", "", value, flags=re.I)
+    value = re.sub(r"</?(?:strong|em|b)>|\*\*|\[\d{1,3}\]", "", value, flags=re.I)
+    value = re.sub(r"\s+([.,])", r"\1", value)
     return " ".join(value.split())
 
 
@@ -53,6 +54,39 @@ def sentences(excerpt):
     for sentence in BREAK.split(excerpt):
         yield sentence, previous
         previous = sentence if len(sentence) <= 250 and not UNSAFE.search(sentence) else ""
+
+
+def passages(value):
+    """Keep a heading local to its section and a pronoun local to its paragraph."""
+    heading = ""
+    lines = []
+
+    def paragraph():
+        nonlocal heading
+        text = clean(" ".join(lines))
+        lines.clear()
+        if not text:
+            return
+        if text.startswith("|"):
+            cells = [s.strip() for s in text.strip("|").split("|")]
+            if len(cells) == 2 and all(cells) and not re.fullmatch(r"[: -]+", cells[0]):
+                yield heading, text, "", cells
+            return
+        for sentence, previous in sentences(text):
+            yield heading, sentence, previous, None
+            # A heading cannot resolve a later paragraph's ambiguous subject.
+            heading = ""
+
+    for line in value.splitlines():
+        line = line.strip()
+        section = re.match(r"^#{1,6}\s+(.+)", line)
+        if not line or section or line.startswith("|") or lines and lines[0].startswith("|") and lines[-1].endswith("|"):
+            yield from paragraph()
+        if section:
+            heading = clean(section[1])
+        elif line:
+            lines.append(line)
+    yield from paragraph()
 
 
 def canonical(word):
@@ -108,7 +142,7 @@ UNITS = re.compile(r"\b(?:usd|eur|gbp|inr|km|kilometers?|miles?|meters?|feet|cel
 COMPARISON = re.compile(r"\b(?:compare|comparison|vs|versus|differ|difference|differences)\b")
 MODIFIERS = {"open", "available", "public", "online", "published", "main", "important", "popular",
              "many", "much", "have", "has", "between", "before", "after", "since", "and", "than",
-             "month", "week", "year", "past", "last", "days", "date"}
+             "month", "week", "year", "past", "last", "days", "date", "developments", "updates"}
 
 
 def relevance(text, tokens, sentence, context, terms):
@@ -118,6 +152,14 @@ def relevance(text, tokens, sentence, context, terms):
         required -= set(YEAR.findall(text))
     direct = {canonical(t) for t in terms(sentence)}
     related = {canonical(t) for t in terms(context)}
+    if re.search(r"\b(?:no|neither)\b", sentence, re.I):
+        return 0
+    if text.startswith("how many ") and re.search(
+            r"\b(?:added|removed|lost|gained|additional|increase|decrease|more|fewer)\b", sentence, re.I):
+        return 0
+    if "population" in required and re.search(
+            r"\b(?:grew by|increased by|declined by|fell by|growth|decrease)\b", sentence, re.I):
+        return 0
     if not required or not direct or not re.search(r"[^\W\d_]{2,}", sentence):
         return 0
     if text.startswith("where ") and not re.search(r"\b(?:in|near|at|between|along|on)\b", sentence, re.I):
@@ -161,7 +203,10 @@ def numeric_claim(text, sentence):
 
 def authority(url, tokens):
     host = urlsplit(url).hostname
-    if host.endswith((".gov", ".edu", ".int")):
+    if host in {"answers.com", "quora.com", "fandom.com"} or host.endswith(
+            (".answers.com", ".quora.com", ".fandom.com")):
+        return -1
+    if host.endswith((".gov", ".edu", ".int", ".gov.uk", ".ac.uk", ".gov.au")):
         return 2
     # Do not reward an arbitrary subdomain containing a query keyword.
     domain = host.split(".")[-2]

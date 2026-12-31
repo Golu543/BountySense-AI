@@ -64,7 +64,8 @@ def payload(query):
     body = dict(query=query, topic="general", search_depth="basic", max_results=LIMIT,
                 auto_parameters=False, include_raw_content=False, include_answer=False,
                 include_images=False, include_published_date=True)
-    hint, start, end = window(query, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    hint, start, end = window(query, now)
     if hint:
         if VOLATILE.search(query) and hint == "pd":
             body["max_age_hours"] = 1
@@ -72,7 +73,11 @@ def payload(query):
             if hint in ("pd", "pw", "pm", "py"):
                 body["time_range"] = {"pd": "day", "pw": "week", "pm": "month", "py": "year"}[hint]
             else:
-                body.update(start_date=str(start.date()), end_date=str(end.date()))
+                # The API describes strict after/before dates. Preserve boundary
+                # days here and enforce the exact inclusive UTC interval locally.
+                body["start_date"] = str(start.date() - timedelta(days=1))
+                if end.date() < now.date():
+                    body["end_date"] = str(end.date() + timedelta(days=1))
             body["filter_by_published_date"] = True
     return body
 

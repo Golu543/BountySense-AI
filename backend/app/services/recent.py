@@ -10,7 +10,7 @@ REPOSITORY = re.compile(
     r" (?:in|of|for|on) (?:github )?" + REPO)
 PAPER = re.compile(
     r"(?:(?:find|list|show) )?(?:(latest|recent) )?(?:(?:academic|research) )?"
-    r"(?:papers|studies) (?:on|about) ([a-z][a-z0-9 -]{2,75}?)"
+    r"(?:papers|studies|research) (?:on|about) ([a-z][a-z0-9 -]{2,75}?)"
     r"(?: (?:published )?(?:since (20\d\d(?:-\d\d-\d\d)?)|(this month)))?")
 REPOS = ("release", "commits")
 

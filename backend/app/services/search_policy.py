@@ -59,6 +59,7 @@ YEAR = re.compile(r"\b(?:1[0-9]{3}|20[0-9]{2})\b")
 
 def window(text, now):
     """Brave page-date hint plus inclusive UTC limits verified on each result."""
+    text = text.casefold()
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if "yesterday" in text:
         day = midnight - timedelta(days=1)
@@ -91,6 +92,11 @@ def window(text, now):
         return f"{start.date()}to{end.date()}", start, end
     elif re.search(r"\b(?:news|headlines|breaking|past week)\b", text):
         days = 7
+    elif re.search(r"\b(?:latest|recent) (?:research|papers|studies)\b", text):
+        start = midnight - timedelta(days=89)
+        return f"{start.date()}to{now.date()}", start, now
+    elif re.search(r"\b(?:latest|current)\b", text) and re.search(r"\b(?:release|version|build)\b", text):
+        return "py", now - timedelta(days=365), now
     elif NOW.search(text) or re.search(
             r"\b(?:hiring|job openings|vacancies|ceo|president|prime minister|mayor|leads)\b", text
     ) and not (YEAR.search(text) or re.search(r"\b(?:was|former|first|previous)\b", text)):
@@ -113,6 +119,6 @@ def dated(row, limits):
             stamp = parsedate_to_datetime(raw)
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
-        return (start is None or stamp >= start) and stamp <= end, str(stamp.date())
+        return (start is None or stamp >= start) and stamp <= end, str(stamp.astimezone(timezone.utc).date())
     except (TypeError, ValueError, OverflowError):
         return False, ""

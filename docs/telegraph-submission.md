@@ -42,6 +42,96 @@ the publication date. This is limited English retrieval under the
 [general web search contract](https://devnode.telegraphprotocol.com/engine/v1/intents/WEB_SEARCH_GENERAL).
 [Mission 09](https://github.com/telegraphprotocol/bounties/issues/197)
 includes web search. Qualification still depends on independent judgment.
+
+## Production evidence and offline replay, 31 December 2026
+
+The [validation record](https://devnode.telegraphprotocol.com/api/miners/7843/validation)
+also shows rejection at 13:05:26 UTC on 30 December, 0/5 answered and
+routable false. The separate Railway regression group returned 2/5 HTTP
+successes. ESA headquarters used an aggregator and Indonesia population
+used the World Bank. The designer, language release and ocean research
+questions returned 404 despite Tavily HTTP 200. Live snippets are unknown.
+
+At `1bf8763`, five shortened Playground excerpts each returned 404 through
+the combined app. Together they yielded five normalized results and ten
+rejected relationship candidates. The revised parser accepted all five
+individually and together. The combined replay evaluated eleven candidates,
+rejected six for relationship and cited [one supporting page](https://www.edgepedia.org/sydney-opera-house).
+It identifies Jørn Utzon. One individual result also explicitly credits a firm.
+The completion team, monarch and jury member were excluded. Tests used
+temporary excerpts, mock Tavily and an empty Wikipedia fallback.
+Production logged 22 Tavily candidates. The replay cannot prove a live fix.
+
+### Request and evidence path
+
+1. Production middleware enforces limits and request IDs. The miner validates
+   and normalizes queries. Bounty verification stays separate. Public search
+   tries appropriate structured sources before eligible index and keyless fallbacks.
+2. Tavily uses bearer authentication over HTTPS with redirects disabled.
+   The client serializes calls, caps identity-encoded JSON at 512 KiB, honors
+   Retry-After and cools down after auth, quota and capacity errors.
+   Basic search requests publication dates and disables automatic parameters,
+   generated answers, images and raw content.
+3. Schema, citation and UTC freshness checks precede extraction. Recent
+   research uses 90 UTC dates. Latest release searches allow a year of
+   dated evidence. Cache age cannot establish publication date.
+4. Keep headings and tables local. Bind actors and events to entities,
+   versions to products and channels. Crossref supplies publication metadata.
+   An excerpt or DOI cannot certify a scientific conclusion.
+5. Reject unsafe, uncertain and conflicting claims. Rank by evidence and
+   source quality, form a brief and validate the three fields. Domain
+   heuristics cannot certify ownership or reachability. Complex clauses,
+   ambiguous names and missing dates can still produce errors. A sample's
+   newest announcement can lag the actual release.
+
+### Offline reviewer checklist
+
+Build the dashboard and install backend requirements per the README.
+From the repository root in an isolated shell without keys run
+
+```powershell
+git hash-object scripts/evidence_cases.py
+.\.venv\Scripts\python.exe -m pytest backend/tests -q
+.\.venv\Scripts\python.exe -m scripts.production_smoke
+.\.venv\Scripts\python.exe -m scripts.evidence_benchmark --subset main --details
+.\.venv\Scripts\python.exe -m scripts.evidence_benchmark --subset holdout --details
+```
+
+The synthetic cases were fixed before tuning, Git blob
+`21b59e37f6ae53cc13456fbb7461912253c41fc2`. Each uses production ASGI,
+mock HTTP, a fresh guard and temporary database. Check expected text
+markers and allowed sources against each brief and refusal reason. Scoring
+requires all markers, contract and citation checks. It cannot detect every
+misleading qualifier. Separate tests cover concurrency and quotas.
+
+| Offline pass | Supported / answerable | Incorrect | Controls refused | HTTP 200/404/503/504 | Brief, citation per 200 | Calls (Tavily) | Median / P95 ms |
+|---|---:|---:|---:|---|---|---:|---:|
+| Main baseline | 20/36 | 5 | 14/18 | 25/27/1/1 | 25/25, 20/25 | 81 (54) | 16.44 / 47.22 |
+| Main first revision | 35/36 | 0 | 18/18 | 35/17/1/1 | 35/35, 35/35 | 77 (52) | 16.48 / 59.39 |
+| Main final | 36/36 | 0 | 18/18 | 36/16/1/1 | 36/36, 36/36 | 77 (52) | 21.04 / 68.71 |
+| Holdout baseline | 10/12 | 1 | 5/6 | 11/7/0/0 | 11/11, 10/11 | 28 (18) | 25.01 / 1134.39 |
+| Holdout final | 12/12 | 0 | 6/6 | 12/6/0/0 | 12/12, 12/12 | 28 (18) | 30.86 / 1137.82 |
+
+Baseline errors included the weaker citation, an increase mistaken for
+capacity, a release candidate, a dependency version, a nightly build
+and a negated publication. The first revision missed an explicit
+release-candidate query. The final 24 unanswered cases include simulated
+rate limiting and timeout. Local times include storage and pacing.
+The small holdout and synthetic sources limit generalization. The split
+was fixed before work began. After an initial holdout run, additional
+release tests outside the split exposed ambiguous versions and missed
+announcement phrasing. Both splits were rerun unchanged after correction.
+The holdout was reused, so a fresh external test is still needed.
+
+A separate transport check reused the first 24 questions with only search
+snippets available. Keyless full-text returned 19 HTTP successes and
+mock Brave returned 23. Five keyless requests needed structured records
+absent from this check. Brave rejected an undated officeholder result.
+These figures measure route coverage and are excluded from the table.
+
+Local QA passed 1,229 backend tests, seven existing offline benchmarks,
+34 dashboard tests and Docker health, readiness and SQLite restart checks.
+
 ## Indexed search configuration
 
 The production logs for 5230970 show four pre-retrieval refusals and one
@@ -60,6 +150,7 @@ client code, logs or tracked files. A local .env file alone is not loaded.
 | Variable | Setting |
 |---|---|
 | TAVILY_API_KEY | Server secret. Blank disables Tavily. |
+| BOUNTYSENSE_SEARCH_RPM | 6 |
 | TAVILY_DAILY_LIMIT | 25 |
 | TAVILY_MONTHLY_LIMIT | 750 |
 | BRAVE_SEARCH_API_KEY | Optional server secret. Leave blank to avoid secondary charges. |
@@ -215,6 +306,7 @@ Confirm the active commit from the linked Railway service. Health and
 readiness alone cannot verify the deployed revision or credential validity.
 
 ```powershell
+.\scripts\verify_miner.ps1
 railway status
 railway deployment list --environment production --limit 3
 $base = 'https://loving-magic-production.up.railway.app'
@@ -232,10 +324,27 @@ never triggers validation.
 
 ```powershell
 $since = [DateTime]::UtcNow.AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
-.\scripts\verify_miner.ps1 -AllowMetered -Count 5
+.\scripts\verify_miner.ps1 -AllowMetered -Group Regression -Count 5 -Review -ExportReport
 $until = [DateTime]::UtcNow.AddSeconds(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
 railway logs --environment production --since $since --until $until --filter miner_request --json
 ```
+
+By default the script only checks health and readiness. Use a PowerShell
+host where the reviewed script is permitted. `-ExportReport` writes UTF-8
+JSON outside the repository with group, case, UTC, latency, status, ID
+and grade. For a separately approved second group confirm remaining
+credits and a quiet rolling minute. Each invocation can incur up to five
+searches per configured index. Never retry uncertain deliveries automatically.
+
+```powershell
+.\scripts\verify_miner.ps1 -AllowMetered -Group Independent -Count 5 -Review -ExportReport
+```
+
+Verify each fact, date and citation. Record incorrect, insufficient,
+unreviewed and unanswered cases separately. Stop rollout on unsafe output,
+quota anomalies, storage failures or quality regression. Roll back as
+above, recheck health, readiness and quota persistence, and retain redacted
+evidence.
 
 Check provider, fallback, tavily_attempted, tavily_status and cache_hit
 by request ID. The retrieval object separates per-provider HTTP status,
@@ -295,5 +404,5 @@ returned 405. Verify the dashboard result directly.
    Never publish secrets or private account data. Record failed checks too.
    Tool discovery, a payment challenge and local ASGI are insufficient.
 
-See [demo and submission drafts](submission-drafts.md). All external actions
+See [Windows MCP setup](telegraph-mcp.md) and [demo and submission drafts](submission-drafts.md). All external actions
 and approvals remain with the operator.

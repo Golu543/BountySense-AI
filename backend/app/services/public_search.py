@@ -14,7 +14,7 @@ import httpx
 
 from .miner_query import Unsupported, discovery, parse
 from .. import miner_trace
-from . import organization, rates, recent, records, reference, tavily, web
+from . import organization, rates, recent, records, reference, tavily, web, web_evidence
 from .telegraph import SearchAnswer, plain_brief
 
 BANK = records.BANK
@@ -181,6 +181,9 @@ def summarize(plan, data, *, fallback=False):
         if not titles or not isinstance(titles, list) or not isinstance(titles[0], str):
             continue
         title = " ".join(titles[0].split())
+        if (web_evidence.INJECTION.search(title)
+                or re.search(r"[<>|\x00-\x1f]|https?://|\[.*?\]\(", title, re.I)):
+            continue
         doi = work["DOI"].lower()
         if (not required <= set(re.findall("[a-z0-9]+", title.lower()))
                 or len(title) > 300 or not re.fullmatch(r"10\.\d{4,9}/[-a-z0-9._;()/]+", doi)):
@@ -202,7 +205,7 @@ def summarize(plan, data, *, fallback=False):
         chosen = [(doi, f"{dates[doi]} {titles_by_doi[doi]}")
                   for doi in sorted(dates, key=dates.get, reverse=True)[:3]]
     answer = "Crossref title matches (metadata only, findings not evaluated):\n"
-    answer += "\n".join(f"[{i}] {title}" for i, (_, title) in enumerate(chosen, 1))
+    answer += "\n".join(f"[{i}] {title} (DOI {doi})" for i, (doi, title) in enumerate(chosen, 1))
     brief = f"Crossref lists {len(chosen)} matching titles on {topic}."
     if dates:
         brief = f"One matching paper on {topic} was published on {dates[chosen[0][0]]}."
