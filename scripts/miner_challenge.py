@@ -47,7 +47,8 @@ CASES = [
 
 
 async def run(cases):
-    if os.getenv("BRAVE_SEARCH_API_KEY") or os.getenv("GITHUB_TOKEN") or not os.getenv("BOUNTYSENSE_DB"):
+    keys = ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "GITHUB_TOKEN")
+    if any(os.getenv(name) for name in keys) or not os.getenv("BOUNTYSENSE_DB"):
         raise SystemExit("Use an isolated database and no provider credentials")
     from backend.app.api.miner import app
     from backend.app.api.production import Guard

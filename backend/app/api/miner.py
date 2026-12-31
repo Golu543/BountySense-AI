@@ -19,8 +19,8 @@ from .. import miner_trace
 from ..integrations.github.miner import GitHub, Limited
 from ..integrations.github.storage import Busy, local_store
 from ..services.opportunities import Profile, report
+from ..services import tavily
 from ..services.miner_query import Unsupported
-from ..services.recent import REPOS
 from ..services.public_search import Missing, Paused, PublicSearch, route
 from ..services.telegraph import BountyProvider, SearchAnswer, SearchRequest
 
@@ -33,7 +33,8 @@ provider = BountyProvider(GitHub(
     store=local_store(), ttl=int(os.getenv("BOUNTYSENSE_TTL", "600")),
     token=os.getenv("GITHUB_TOKEN"),
     pages=int(os.getenv("BOUNTYSENSE_PAGES", "2")), diversify=True))
-public = PublicSearch(web_key=os.getenv("BRAVE_SEARCH_API_KEY"))
+public = PublicSearch(web_key=os.getenv("BRAVE_SEARCH_API_KEY"),
+                      tavily_client=tavily.Client.configured(provider.github.store))
 # No extra outbound concurrency. Allow two short waits for a public cache fill.
 public_waiters = BoundedSemaphore(2)
 
@@ -96,6 +97,7 @@ async def ready():
         return failure(503, "cooldown", "GitHub requests paused.", min(waits))
     return {"status": "degraded" if any(waits) else "ready",
             "providers": ["github", "crossref", "worldbank", "pypi", "wikipedia", "ecb", "usgs",
+                          *(["tavily"] if public.tavily else []),
                           "brave" if public.web_key else "gdelt"],
             "version": app.version}
 
@@ -125,7 +127,7 @@ async def run_search(body):
     acquired = github = False
     try:
         async with asyncio.timeout(DEADLINE):
-            plan = None if isinstance(body, Profile) else route(body.query, web_enabled=bool(public.web_key))
+            plan = None if isinstance(body, Profile) else route(body.query, web_enabled=public.indexed)
             if plan is not None:
                 miner_trace.mark(route=plan.category)
             github = plan is None or plan.category in ("bounty", "developer")
@@ -142,10 +144,8 @@ async def run_search(body):
                 return failure(429, "busy", "Another scan is in progress.", 2)
             if plan is None:
                 return report(await provider.github.search(body))
-            if plan.category in REPOS:
-                answer = await public.search(plan, provider.github.quota)
-            elif not github:
-                answer = await public.resolve(plan)
+            if not github:
+                answer = await public.resolve(plan, body.query, provider.github.quota)
             else:
                 answer = await provider.search(plan.topic)
             if not answer.sources:
@@ -155,6 +155,12 @@ async def run_search(body):
             if not answer.direct:
                 raise Missing
             return answer
+    except tavily.Unavailable as exc:
+        if exc.reason == "timeout":
+            return failure(504, "timeout", "Search exceeded the time budget.")
+        if exc.retry:
+            return failure(503, "source_limited", "Search provider unavailable.", exc.retry)
+        return failure(502, "source_unavailable", "Search provider unavailable.")
     except Missing:
         return failure(404, "no_evidence", "No matching public record verified.")
     except Busy:

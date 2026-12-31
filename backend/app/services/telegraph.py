@@ -17,7 +17,7 @@ def plain_brief(sentence):
     # Generated templates only. Keep decimal version separators, reject markup
     # and upstream punctuation that could introduce another sentence.
     if (len(sentence) <= 80 and len(sentence.encode()) <= 256
-            and re.fullmatch(r"[\w +,'’&/=\-]+(?:\.(?=\w)[\w +,'’&/=\-]+)*\.", sentence)):
+            and re.fullmatch(r"[\w +,'’&/=$€£₹%°\-]+(?:\.(?=\w)[\w +,'’&/=$€£₹%°\-]+)*\.", sentence)):
         return sentence
     return "A matching public record was found."
 

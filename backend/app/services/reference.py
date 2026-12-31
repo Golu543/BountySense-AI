@@ -21,7 +21,7 @@ def parameters(topic):
                 ppprop="disambiguation|wikibase-shortdesc", titles=topic)
 
 
-def introduction(topic, data, missing, unsupported, intent):
+def introduction(topic, data, missing, unsupported, intent, *, fallback=False):
     result = data["query"]
     page, = result["pages"]
     if "missing" in page or "invalid" in page or page["ns"] != 0:
@@ -50,7 +50,7 @@ def introduction(topic, data, missing, unsupported, intent):
     if len(paragraph) > 1400:
         paragraph = paragraph[:1399].rsplit(" ", 1)[0] + "..."
     if not facts.supported(intent, kind, paragraph, title):
-        if intent in ("headquarters", "founded"):
+        if intent in ("headquarters", "founded") or fallback:
             raise missing
         raise unsupported("Subject or requested fact unclear. Specify the full name and context.")
     source = f"https://en.wikipedia.org/w/index.php?oldid={revision}"

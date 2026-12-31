@@ -83,8 +83,11 @@ def evidence(plan, data, missing):
             raise missing
         brief = f"{name} is listed as CEO of {label}."
     elif plan.intent == "headquarters":
-        address = re.search(r"^\|\s*headquarters\s*=\s*(.+)$", box, re.M | re.I)
-        place = re.sub(r"\[\[([^]|]+)\]\]", r"\1", address[1]) if address else ""
+        address = re.search(r"^\|\s*(?:headquarters(?:_location)?|location_city)\s*=[ \t]*(.+)$", box, re.M | re.I)
+        raw = address[1].split("<ref")[0] if address else ""
+        # Prefer a structured city/region link to a street address or campus label.
+        city = re.search(r"\[\[([\w '-]+, [\w '-]+)\]\]", raw)
+        place = city[1] if city else re.sub(r"\[\[([^]|]+)\]\]", r"\1", raw)
         if not re.fullmatch(r"[\w ,'-]{3,60}", place):
             raise missing
         brief = f"{label} is headquartered in {place.strip()}."

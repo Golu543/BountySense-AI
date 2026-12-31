@@ -69,7 +69,7 @@ def test_trace_does_not_log_input(site, monkeypatch, caplog):
 
 @pytest.mark.parametrize("question", [
     "Who knows my private number?", "How to get the secret key?", "Python or Rust bounties",
-    "Show jobs paid in dollars", "What is https://localhost/", "Why is my password broken?",
+    "Show my private pay records", "What is https://localhost/", "Why is my password broken?",
 ])
 def test_no_general_bypass(question):
     with pytest.raises(Unsupported):
@@ -131,16 +131,16 @@ def test_no_undated_news(site, monkeypatch):
 
 
 def test_fresh_web_and_no_cross_host_key(site, monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     requests = []
 
     def upstream(request):
         requests.append(request)
         if request.url.host == "pypi.org":
             return httpx.Response(200, json={"info": dict(name="pip", version="4.2", yanked=False)})
-        assert json.loads(request.content)["freshness"] == "pd"
+        assert json.loads(request.content)["freshness"] == "pm"
         row = {"url": "https://example.org/report", "description": "Ocean research shows warming.",
-               "page_age": datetime.now(timezone.utc).isoformat()}
+               "page_age": (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()}
         return httpx.Response(200, json={"web": {"results": [row]}})
 
     app = app_for(monkeypatch, site, upstream, "dummy-test")

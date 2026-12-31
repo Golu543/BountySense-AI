@@ -12,6 +12,17 @@ BOUND = re.compile(r"\b(above|over|more than|at least|below|under|less than|at m
 TARGET = re.compile(r"\b(?:bount(?:y|ies)|issues?|tasks?|opportunit(?:y|ies))\b")
 
 
+def discovery(text):
+    """Reserve bounty and developer filters, not every mention of a social issue."""
+    if not TARGET.search(text):
+        return False
+    words = set(re.findall(r"[\w.]+", text))
+    return bool(re.search(r"\bbount(?:y|ies)\b", text)
+                or words.intersection((*LANGUAGES, *SKILLS, "github", "developer", "developers",
+                                       "paid", "reward", "rewards", "beginner", "open-source"))
+                or "$" in text or TARGET.fullmatch(text))
+
+
 class Unsupported(ValueError):
     pass
 

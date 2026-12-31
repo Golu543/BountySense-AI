@@ -61,7 +61,7 @@ CONTROLS = ["Who is the current CEO?", "What is Mercury?", "Find my private acco
 
 
 async def run(directory):
-    for name in ("BRAVE_SEARCH_API_KEY", "GITHUB_TOKEN"):
+    for name in ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "GITHUB_TOKEN"):
         os.environ.pop(name, None)
     os.environ.update(BOUNTYSENSE_DB=os.path.join(directory, "public.sqlite3"),
                       BOUNTYSENSE_HOSTS="localhost", BOUNTYSENSE_SEARCH_RPM="6",

@@ -25,10 +25,12 @@ def country(topic, data, missing, unsupported):
 
 
 def statistic(text):
+    text = re.sub(r"^(?:according to (?:the )?world bank,? |world bank )|"
+                  r" (?:according to|from|as reported by) (?:the )?world bank$", "", text)
     text = re.sub(r"^how many people (?:live|lived|are living) in ", "population of ", text)
     match = re.fullmatch(r"(?:(?:what (?:is|was)|find|show) )?(?:the )?"
                          r"(?:(latest|current) )?(population|gdp(?: per capita)?) (?:of|for|in) "
-                         r"([a-z][a-z '-]{1,55}?)(?: (?:in |for )?([12]\d{3}))?", text)
+                         r"([^\W\d_][\w '-]{1,55}?)(?: (?:in |for )?([12]\d{3}))?", text)
     if match:
         when, metric, name, year = match.groups()
         if not (when and year):

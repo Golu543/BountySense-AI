@@ -12,17 +12,15 @@ from urllib.parse import quote
 
 import httpx
 
-from .miner_query import Unsupported, TARGET, parse
+from .miner_query import Unsupported, discovery, parse
 from .. import miner_trace
-from . import organization, rates, recent, records, reference, web
+from . import organization, rates, recent, records, reference, tavily, web
 from .telegraph import SearchAnswer, plain_brief
 
 BANK = records.BANK
 PYPI = "https://pypi.org/pypi/"
 WORKS = "https://api.crossref.org/works"
 PACKAGE = r"([a-z0-9](?:[a-z0-9._-]{0,60}[a-z0-9])?)"
-PRIVATE = re.compile(r"(?i)\b(?:password|secret|bearer|api key|credentials?|token)\b|"
-                     r"(?:gh[pousr]_|github_pat_|sk-|AKIA)|[a-z0-9]{30,}")
 
 
 @dataclass(frozen=True)
@@ -49,7 +47,12 @@ def normalized(query):
     query = re.sub(r"^(?:(?:find|show|list|search for) )?((?:(?:latest|recent|research|academic) )*)"
                    r"(?:paper|study|publications?|articles?) (on|about) ", r"\1papers \2 ", query, flags=re.I)
     query = re.sub(r"^(?:show|give|tell) me (?!about )(?:the )?", "", query, flags=re.I)
+    query = re.sub(r"^where (?:is|are) (?:the )?(?:corporate )?(?:headquarters|head office) of (.+?)(?: located)?$",
+                   r"where is \1 headquartered", query, flags=re.I)
     query = re.sub(r"^(?:the )?capital of ", "capital of ", query, flags=re.I)
+    query = re.sub(r"^what is the ((?:current )?(?:ceo|chief executive|president) of .+) called$",
+                   r"who is the \1", query, flags=re.I)
+    query = re.sub(r"^what is the world bank income group of ", "what is the income group of ", query, flags=re.I)
     query = re.sub(r"^list the ", "list ", query, flags=re.I)
     query = re.sub(r"^which region is ", "what region is ", query, flags=re.I)
     query = re.sub(r"^which version of ([a-z0-9._-]+) is (?:the )?latest on pypi$",
@@ -60,24 +63,23 @@ def normalized(query):
 def route(query, *, web_enabled=False):
     query = normalized(query)
     text = query.lower()
-    if TARGET.search(text):
+    if web.sensitive(text):
+        raise Unsupported("Sensitive or unsupported search terms.")
+    if discovery(text):
         parse(query)
         return Route("bounty" if re.search(r"\bbount", text) else "developer", query)
-    if PRIVATE.search(text) or re.search(r"\b(?:private|personal|confidential|login|password|passport|ssn)\b", text):
-        raise Unsupported("Sensitive or unsupported search terms.")
     if magnitude := records.earthquake(text):
         return Route("quakes", magnitude)
-    if not web.sensitive(text):
-        if name := organization.executive(text):
-            return Route("organization", name, "ceo")
-        if stat := records.statistic(text):
-            return Route("indicator", *stat)
+    if name := organization.executive(text):
+        return Route("organization", name, "ceo")
+    if stat := records.statistic(text):
+        return Route("indicator", *stat)
     if match := recent.REPOSITORY.fullmatch(text):
         mode, repo = match.groups()
         return Route("commits" if "commit" in mode or "activity" in mode else "release", repo)
     if window := recent.research(text):
         return Route("dated", *window)
-    if match := re.fullmatch(r"(?:what is (?:the )?)?capital of ([a-z][a-z '-]{1,55})", text):
+    if match := re.fullmatch(r"(?:what is (?:the )?)?capital of ([^\W\d_][\w '’-]{1,55})", text):
         return Route("country", match[1])
     if match := re.fullmatch(r"(?:what is |describe |look up )(?:the )?(?:python|pypi) package " + PACKAGE, text):
         return Route("technical", match[1])
@@ -98,7 +100,7 @@ def route(query, *, web_enabled=False):
         return Route("region", match[1])
     if match := rates.QUERY.fullmatch(text):
         return Route("rates", " ".join(match.groups()).upper())
-    topic = None if web.NOW.search(text) or web.acronym(text) else reference.subject(query)
+    topic = None if web.general(text) else reference.subject(query)
     # Do not interpret a long, multi-clause question as a literal page title.
     if topic and (topic[1] != "overview" or len(topic[0].split()) < 6
                   or not web.eligible(text, web_enabled)):
@@ -129,10 +131,10 @@ def normalize(name):
     return re.sub(r"[-_.]+", "-", name.casefold())
 
 
-def summarize(plan, data):
+def summarize(plan, data, *, fallback=False):
     topic = plan.topic
     if plan.category == "reference":
-        return reference.introduction(topic, data, Missing, Unsupported, plan.intent)
+        return reference.introduction(topic, data, Missing, Unsupported, plan.intent, fallback=fallback)
     if plan.category in ("country", "region", "income"):
         row = records.country(topic, data, Missing, Unsupported)
         code = row["iso2Code"]
@@ -214,48 +216,87 @@ def summarize(plan, data):
 
 
 class PublicSearch:
-    def __init__(self, transport=None, web_key=None):
-        self.web_key = web_key
+    def __init__(self, transport=None, web_key=None, tavily_client=None):
+        self.web_key = (web_key or "").strip() or None
+        self.tavily = tavily_client
         self.transport = transport
         self.cache = OrderedDict()
         self.next_read = {}
         self.countries_until = 0
         self.countries = None
 
-    async def resolve(self, plan):
-        """One bounded alternate, preserving constraints and upstream failures."""
-        try:
-            result = await self.search(plan)
-            if result.direct:
-                return result
-            raise Missing
-        except (Missing, httpx.TimeoutException, httpx.NetworkError) as error:
-            fallback = None
-            if plan.category == "reference":
-                if plan.intent in ("headquarters", "founded"):
-                    fallback = Route("organization", plan.topic, plan.intent)
-                elif plan.intent in ("overview", "person") and len(plan.topic.split()) > 1:
-                    fallback = Route("title", plan.topic, plan.intent)
-            elif plan.category == "web" and isinstance(error, (httpx.TimeoutException, httpx.NetworkError)):
-                if not web.NOW.search(plan.topic):
-                    fallback = Route("fulltext", plan.topic)
-            elif plan.category == "fulltext" and web.acronym(plan.topic):
-                fallback = Route("expansion", plan.topic)
-            elif plan.category == "fulltext" and not web.NOW.search(plan.topic):
-                terms = web.terms(plan.topic)
-                if 2 <= len(terms) <= 6 and " known as " not in plan.topic:
-                    fallback = Route("phrase", plan.topic)
-            if not fallback or (not isinstance(error, Missing) and fallback.category != "fulltext"):
-                raise
-            miner_trace.mark(fallback=fallback.category)
+    @property
+    def indexed(self):
+        return bool(self.tavily or self.web_key)
+
+    def alternatives(self, plan, text):
+        """Ordered, finite plan. No recursive retries or cross-provider credentials."""
+        if plan.category != "web":
+            yield plan
+        if plan.category == "reference" and plan.intent in ("headquarters", "founded"):
+            yield Route("organization", plan.topic, plan.intent)
+        if text and self.indexed and web.eligible(text, True):
+            if self.tavily:
+                yield Route("tavily", text)
+            if self.web_key and len(text.split()) <= 75:
+                yield Route("web", text)
+        if plan.category == "reference":
+            if plan.intent in ("overview", "person") and len(plan.topic.split()) > 1:
+                yield Route("title", plan.topic, plan.intent)
+        elif plan.category == "web" and web.eligible(text, False):
+            if web.NOW.search(text) and web.headlines(text):
+                yield Route("news", text)
+            elif not web.NOW.search(text):
+                yield Route("fulltext", text)
+        elif plan.category == "fulltext" and web.acronym(text):
+            yield Route("expansion", text)
+        elif plan.category == "fulltext" and not web.NOW.search(text):
+            if 2 <= len(web.terms(text)) <= 6 and " known as " not in text:
+                yield Route("phrase", text)
+
+    async def resolve(self, plan, query=None, quota=None):
+        text = normalized(query).lower() if query else plan.topic
+        failure = None
+        for candidate in self.alternatives(plan, text):
+            category = candidate.category
+            if candidate != plan:
+                miner_trace.mark(fallback=category)
             try:
-                return await self.search(fallback)
+                if category in recent.REPOS:
+                    result = await self.search(candidate, quota)
+                else:
+                    result = await self.search(candidate)
+                if result.direct:
+                    miner_trace.mark(provider=category)
+                    return result
+            except web.Conflict:
+                miner_trace.mark(conflict=True)
+                raise Missing from None
             except Missing:
-                raise error
+                if category == "web" and not self.tavily:
+                    raise
+                if category == "tavily":
+                    miner_trace.mark(tavily_status="no_evidence")
+            except tavily.Unavailable as exc:
+                miner_trace.mark(tavily_status=exc.reason)
+                failure = exc
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                if not self.indexed:
+                    raise
+                failure = exc
+            except (httpx.HTTPStatusError, Paused) as exc:
+                if not self.indexed or category == "web":
+                    raise
+                failure = exc
+        if failure:
+            raise failure
+        raise Missing
 
     async def search(self, plan, quota=None):
         topic = plan.topic
-        if plan.category in ("fulltext", "web", "quakes", "news", "expansion", "phrase"):
+        if plan.category == "tavily":
+            url, params = tavily.URL, {}
+        elif plan.category in ("fulltext", "web", "quakes", "news", "expansion", "phrase"):
             url, params = web.request(plan)
         elif plan.category == "organization":
             url, params = reference.API, organization.parameters(topic, plan.intent)
@@ -289,6 +330,7 @@ class PublicSearch:
             expires, answer = self.cache[key]
             if time.monotonic() < expires:
                 self.cache.move_to_end(key)
+                miner_trace.mark(cache_hit=True)
                 if plan.category == "rates":
                     if not rates.fresh(answer[0]):
                         raise Missing
@@ -306,7 +348,11 @@ class PublicSearch:
             metric, year = plan.intent.split("/")
             url = f"{BANK}/{code}/indicator/{records.INDICATORS[metric]}"
             params = {"format": "json", **({"mrnev": 1} if year == "latest" else {"date": year})}
-        data = await self.fetch(plan, url, params, quota)
+        if plan.category == "tavily":
+            data = await self.tavily.search(topic)
+            miner_trace.mark(tavily_status="ok")
+        else:
+            data = await self.fetch(plan, url, params, quota)
         if plan.category == "rates":
             text, urls, brief, published = rates.quote(topic, data, Missing)
         elif plan.category == "quakes":
@@ -322,16 +368,16 @@ class PublicSearch:
                 raise Missing
             text, urls, brief = reference.introduction(
                 topic, {"query": {"pages": pages}}, Missing, Unsupported, plan.intent)
-        elif plan.category in ("web", "fulltext", "news", "expansion", "phrase"):
+        elif plan.category in ("web", "tavily", "fulltext", "news", "expansion", "phrase"):
             text, urls, brief = web.evidence(plan, data, Missing)
         elif plan.category in recent.REPOS:
             text, urls, brief = recent.repository(plan, data, Missing)
         else:
-            text, urls, brief = summarize(plan, data)
+            text, urls, brief = summarize(plan, data, fallback=self.indexed)
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         answer = SearchAnswer(answer=f"{text}\nRetrieved {stamp}.", sources=urls, brief=plain_brief(brief))
         if (plan.category in ("web", "quakes", "news") or not answer.direct
-                or plan.category == "fulltext" and web.NOW.search(topic)):
+                or plan.category in ("tavily", "fulltext") and web.window(topic, datetime.now(timezone.utc))[0]):
             return answer
         cached = (published, answer) if plan.category == "rates" else answer
         ttl = 60 if plan.category in (*recent.REPOS, "current", "dated", "organization") else 120

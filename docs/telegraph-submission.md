@@ -42,21 +42,61 @@ the publication date. This is limited English retrieval under the
 [general web search contract](https://devnode.telegraphprotocol.com/engine/v1/intents/WEB_SEARCH_GENERAL).
 [Mission 09](https://github.com/telegraphprotocol/bounties/issues/197)
 includes web search. Qualification still depends on independent judgment.
-For a separately approved broader search subscription, obtain a
-[Brave Web Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
-key, set a spending cap with the provider, add BRAVE_SEARCH_API_KEY as a
-server-only secret and restart. Leave unset for keyless operation. Enabling
-it sends eligible public search terms to Brave and may incur charges.
-The client requests five results, never follows result links, requires a
-recent page date for time-sensitive queries and does not cache Brave output.
-Only mock transport was tested. Confirm account terms and snippets rights.
+## Indexed search configuration
 
-Run `python -m scripts.production_challenge` after building the dashboard.
-It removes both keys from its process, creates a temporary SQLite database,
-runs startup storage checks and calls the combined production app with one
-rolling six-request budget across 5 regressions, 40 frozen questions and
-3 controls. Allow at least seven minutes. Inspect JSON lines for evidence
-and directness. A cited negative review counts as zero opportunities.
+The production logs for 5230970 show four pre-retrieval refusals and one
+full-text miss. The validator questions remain unknown. Public queries
+first use applicable specialized APIs. A general request or missing fact
+can use [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search),
+then optional [Brave Search](https://api-dashboard.search.brave.com/api-reference/web/search/post).
+There is no Brave-only category. Keyless sources still work without either
+key. Quotes, forecasts, job listings and broad web coverage generally need
+an index. Neither index guarantees an answer. Bounty reviews stay separate.
+
+Set these in the Railway **backend service** environment before startup.
+Use the existing secret for TAVILY_API_KEY. Never paste secrets into commands,
+client code, logs or tracked files. A local .env file alone is not loaded.
+
+| Variable | Setting |
+|---|---|
+| TAVILY_API_KEY | Server secret. Blank disables Tavily. |
+| TAVILY_DAILY_LIMIT | 25 |
+| TAVILY_MONTHLY_LIMIT | 750 |
+| BRAVE_SEARCH_API_KEY | Optional server secret. Leave blank to avoid secondary charges. |
+
+One basic Tavily POST at most per search, five results, about one credit
+per completed call. No retries or generated answers. Reservations include
+failures and persist in the SQLite quota table on the mounted volume.
+UTC day and calendar month counters apply per database. Keep one replica.
+A zero limit disables Tavily. Keep provider overages disabled and configure
+separate account limits for Brave. A single request may use both providers.
+Tavily has a ten-second total timeout within the shared 35-second deadline.
+Only stable Tavily answers enter the 48-entry, 120-second process cache.
+Search providers receive normalized public terms. Result URLs are never
+fetched. Review source and snippet usage terms before serving.
+
+For rollback, set either Tavily limit to 0 and restart. Leave Brave unset
+for keyless operation. If necessary restore the last approved image with
+the same volume and quotas. Do not clear usage counters.
+
+## Reproduce the anonymous evaluation
+
+Build the dashboard, then run in a clean shell. The 54 fixed questions
+include a 12-question held-out subset. The run uses anonymous public APIs
+through the combined app at six RPM, a temporary DB and a new output file.
+Keep the file private. Review answers against the actual source and date,
+then pass supported and wrong IDs as separate space-delimited lists using
+`--verified` and `--wrong`. Use `--insufficient` for cited responses that
+fall short of the requested fact. Unreviewed answers receive no credit.
+
+```powershell
+python -m scripts.general_evaluation review.log --subset all
+python -m scripts.general_evaluation review.log --review --subset main
+python -m scripts.general_evaluation review.log --review --subset holdout
+```
+
+A cited negative review counts as zero opportunities. The legacy
+`python -m scripts.production_challenge` is also keyless.
 
 ## Reproduce locally
 
@@ -170,53 +210,35 @@ for volume setup only, application UID 10001, BOUNTYSENSE_DB=/data/bountysense/p
 BOUNTYSENSE_BIND=0.0.0.0 and Railway's PORT. Set BOUNTYSENSE_HOSTS to
 `loving-magic-production.up.railway.app,healthcheck.railway.app,localhost,127.0.0.1`.
 Keep BOUNTYSENSE_SEARCH_RPM=6, BOUNTYSENSE_CHECKS=4, BOUNTYSENSE_PAGES=2,
-BOUNTYSENSE_TTL=600. Leave docs, diagnostics, schema adoption and provider
-keys off for this anonymous check. Verify the active deployment commit
-against the approved SHA in the linked Railway service. The version
-strings on health and readiness cannot identify a commit.
-
-Run from the linked production service in a quiet minute after the prior
-window expires. Stop on errors and honor Retry-After. Check the returned
-facts, dates, links and exclusion reasons by hand.
+BOUNTYSENSE_TTL=600. Leave docs, diagnostics and schema adoption off.
+Confirm the active commit from the linked Railway service. Health and
+readiness alone cannot verify the deployed revision or credential validity.
 
 ```powershell
 railway status
 railway deployment list --environment production --limit 3
 $base = 'https://loving-magic-production.up.railway.app'
-$since = [DateTime]::UtcNow.AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
-if ((Invoke-RestMethod "$base/health").status -ne 'ok') { throw 'Health failed' }
-if ((Invoke-RestMethod "$base/ready").status -ne 'ready') { throw 'Check quotas' }
-$questions = @(
-  'What is the latest version of FastAPI?',
-  'What is the latest release of pallets/flask?',
-  'What are the latest earthquakes reported by USGS?',
-  'Who is the current CEO of Microsoft?',
-  'Find recent Python developer bounties'
-)
-foreach ($q in $questions) {
-  $json = @{query=$q} | ConvertTo-Json -Compress
-  try {
-    $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/miner/v1/search" `
-      -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 40
-  } catch {
-    if ($_.Exception.Response) {
-      Write-Warning ("Retry-After " + $_.Exception.Response.Headers['Retry-After'])
-    }
-    throw
-  }
-  $d = $r.Content | ConvertFrom-Json
-  if ($r.Headers['Content-Type'] -notmatch 'charset=utf-8' -or
-      (($d.PSObject.Properties.Name | Sort-Object) -join ',') -ne 'answer,brief,sources' -or
-      !$d.answer -or !$d.sources.Count -or $d.brief -notmatch '^[^!?\r\n]{1,79}\.$' -or
-      $d.brief -match '\.\s') { throw 'Invalid response' }
-  [PSCustomObject]@{Utc=[DateTime]::UtcNow.ToString('o'); Id=$r.Headers['X-Request-ID']
-    Brief=$d.brief; Answer=$d.answer; Evidence=($d.sources -join ', ')} | Format-List
-  Start-Sleep -Seconds 12
-}
-$until = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-railway logs --environment production --since $since --until $until --filter miner_request --json
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod "$base/ready"
 Invoke-RestMethod 'https://devnode.telegraphprotocol.com/api/miners/7843/validation' | ConvertTo-Json -Depth 6
 ```
+
+Only after separate spending approval, wait for a quiet rolling minute.
+The following check makes up to five search requests, stops on the first
+error and never triggers validation. Honor Retry-After. Review each fact,
+source URL and date manually. Replace the time window if inspecting older logs.
+
+```powershell
+$since = [DateTime]::UtcNow.AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+.\scripts\verify_miner.ps1 -AllowMetered -Count 5
+$until = [DateTime]::UtcNow.AddSeconds(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+railway logs --environment production --since $since --until $until --filter miner_request --json
+```
+
+Check provider, fallback, tavily_attempted, tavily_status and cache_hit
+by request ID. Count attempts as a conservative credit estimate and
+reconcile with the provider dashboard. A cooldown can follow authentication,
+quota or rate errors. A budget refusal occurs before a paid call.
 
 Use [timestamped service logs](https://docs.railway.com/cli/logs) in a
 private terminal. Correlate each ID, status, route, fallback if present,
