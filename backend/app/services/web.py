@@ -2,7 +2,8 @@
 from datetime import datetime, timedelta, timezone
 import re
 
-from . import reference, web_evidence
+from .. import miner_trace
+from . import reference, web_evidence, web_facts
 from .search_policy import NOW, VOLATILE, YEAR, dated, safe_link, sensitive, window
 from .telegraph import plain_brief
 
@@ -107,36 +108,40 @@ def request(plan):
     return reference.API, params
 
 
-def documents(plan, data):
-    if plan.category == "tavily":
+def documents(plan, data, stats):
+    rejected = stats["rejected"]
+    if plan.category in ("tavily", "web"):
         limits = window(plan.topic, datetime.now(timezone.utc))
-        for row in data:
-            if not safe_link(row["url"]):
-                continue
-            valid, stamp = dated(row, limits)
-            if valid:
-                label = "Search excerpt via Tavily" + (" dated " + stamp if stamp else "")
-                yield row["url"], row.get("title"), row["content"], label
-    elif plan.category == "web":
-        limits = window(plan.topic, datetime.now(timezone.utc))
-        for row in data.get("web", {}).get("results", [])[:5]:
+        rows = data if plan.category == "tavily" else data.get("web", {}).get("results", [])[:5]
+    else:
+        rows = sorted(data.get("query", {}).get("pages", []), key=lambda x: x["index"])[:4]
+    # Tavily can discard individually malformed rows at the schema boundary.
+    stats["results_returned"] = max(stats["results_returned"], len(rows))
+    for index, row in enumerate(rows):
+        if plan.category in ("tavily", "web"):
             if not isinstance(row, dict) or not safe_link(row.get("url")):
+                rejected["citation"] += 1
                 continue
             valid, stamp = dated(row, limits)
             if not valid:
+                rejected["freshness"] += 1
+                continue
+            if plan.category == "tavily":
+                label = "Search excerpt via Tavily" + (" dated " + stamp if stamp else "")
+                yield index, row["url"], row.get("title"), row["content"], label
                 continue
             label = "Web search excerpt via Brave" + (" dated " + stamp if stamp else "")
             extra = row.get("extra_snippets")
             excerpts = [row.get("description"), *(extra[:5] if isinstance(extra, list) else [])]
             for excerpt in excerpts:
-                yield row["url"], row.get("title"), excerpt, label
-    else:
-        for row in sorted(data.get("query", {}).get("pages", []), key=lambda x: x["index"])[:4]:
+                yield index, row["url"], row.get("title"), excerpt, label
+        else:
             rev = row.get("lastrevid")
             if (row.get("ns") != 0 or type(rev) is not int or rev < 1
                     or "disambiguation" in row.get("pageprops", {})):
+                rejected["page"] += 1
                 continue
-            yield (f"https://en.wikipedia.org/w/index.php?oldid={rev}", row.get("title"), row.get("extract"),
+            yield (index, f"https://en.wikipedia.org/w/index.php?oldid={rev}", row.get("title"), row.get("extract"),
                    "Wikipedia contributors, excerpt with normalized spacing, CC BY-SA 4.0 "
                    "https://creativecommons.org/licenses/by-sa/4.0/")
 
@@ -162,86 +167,134 @@ def evidence(plan, data, missing):
                 return f'GDELT indexed this headline on {seen.date()} [1]: {title}', [link], brief
         raise missing
     tokens = terms(plan.topic)
-    matches = []
-    claims = set()
-    relationship = web_evidence.relationship(plan.topic)
+    stats = miner_trace.retrieval(plan.category)
+    request = web_facts.intent(plan.topic)
     causal = plan.topic.startswith(("why ", "what causes "))
     abbreviation = acronym(plan.topic)
     if causal:
         tokens = [t for t in tokens if t not in ("occur", "happen")]
     if abbreviation:
         tokens = [abbreviation[1]]
-    for url, title, excerpt, label in documents(plan, data):
+    matches = {}
+    claims = set()
+    denials = []
+    rejected = stats["rejected"]
+    normalized = set()
+    for index, url, title, excerpt, label in documents(plan, data, stats):
         title = web_evidence.clean(title)
         cleaned = web_evidence.clean(excerpt)
+        if not cleaned:
+            rejected["empty_or_invalid_text"] += 1
+            continue
         if web_evidence.INJECTION.search(title + " " + cleaned):
+            rejected["instruction"] += 1
+            continue
+        if web_evidence.RETRACTION.search(cleaned):
+            rejected["retracted"] += 1
             continue
         if web_evidence.UNSAFE.search(title):
             title = ""
-        previous = ""
-        for sentence in re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", cleaned):
-            context = previous
-            previous = sentence if len(sentence) <= 250 and not web_evidence.UNSAFE.search(sentence) else ""
+        normalized.add(index)
+        stats["results_normalized"] = len(normalized)
+        for sentence, context in web_evidence.sentences(cleaned):
+            stats["candidate_sentences"] += 1
+            if not 8 <= len(sentence) <= 450 or sentence.endswith(("?", "!")):
+                rejected["fragment"] += 1
+                continue
+            if web_evidence.UNSAFE.search(sentence):
+                if request and web_facts.disputes(request, sentence):
+                    denials.append(sentence.casefold())
+                rejected["unsafe_or_uncertain"] += 1
+                continue
+            if not web_evidence.temporal(plan.topic, sentence):
+                rejected["date"] += 1
+                continue
             if plan.category == "fulltext" and NOW.search(plan.topic):
-                # Page edits alone cannot establish when the event occurred.
+                # A recent page edit cannot establish when an event occurred.
                 today = datetime.now(timezone.utc)
                 if not any(day in sentence for day in (
                         today.strftime("%B %d, %Y"), today.strftime("%d %B %Y"), today.date().isoformat())):
+                    rejected["date"] += 1
                     continue
-            if (not 8 <= len(sentence) <= 450 or not sentence.endswith(".")
-                    or web_evidence.UNSAFE.search(sentence) or not web_evidence.temporal(plan.topic, sentence)):
-                continue
-            score = web_evidence.relevance(plan.topic, tokens, sentence, title + " " + context, terms)
-            claim = web_evidence.numeric_claim(plan.topic, sentence)
-            if plan.topic.startswith("who ") or relationship:
-                bound = web_evidence.who(plan.topic, sentence, context)
-                if not bound:
+
+            if request:
+                # A complete bound predicate is stronger than shared keywords.
+                fact = web_facts.bind(request, plan.topic, sentence, context)
+                if not fact:
+                    rejected["relationship"] += 1
                     continue
-                sentence, claim = bound
-                score = max(1, score)
-            if not score:
-                continue
-            if causal and not re.search(
-                    r"\b(?:because|due to|caused by|occurs? when|result(?:s|ing)? from|owing to|explained by)\b",
-                    sentence, re.I):
-                continue
-            if re.match(r"how (?:do|does|did|can|is|are) ", plan.topic) and not re.search(
-                    r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)",
-                    sentence, re.I):
-                continue
-            if plan.topic.startswith("which ") and len(tokens) == 2:
-                noun, adjective = tokens
-                if adjective.endswith("est") and not re.search(
-                        rf"\b{adjective} {noun}\b|\b{noun} is the {adjective}\b", sentence, re.I):
+                sentence = fact.statement.removesuffix(".") + "."
+                claim = fact.value
+                score = fact.strength
+                brief = plain_brief(sentence)
+                if brief != sentence:
+                    brief = fact.short if plain_brief(fact.short) == fact.short else None
+            else:
+                score = web_evidence.relevance(plan.topic, tokens, sentence, title + " " + context, terms)
+                if not score:
+                    rejected["relevance"] += 1
                     continue
-            if plan.topic.startswith("how ") and " generate " in plan.topic:
-                subject = plan.topic.split(" generate ")[0].split(" ", 2)[-1].removeprefix("a ")
-                if not re.match(r"(?:an? |the )?" + re.escape(subject) + r"\b", sentence, re.I):
+                if not sentence.endswith("."):
+                    rejected["fragment"] += 1
                     continue
-            if re.search(r"\b(?:not|never) (?:invented|designed|created|written|founded)\b", sentence, re.I):
-                continue
-            if " known as " in plan.topic and not re.search(r"\b(?:known|called|nicknamed|dubbed)\b", sentence, re.I):
-                continue
-            if (plan.topic.startswith("when ") or " date " in plan.topic) and not YEAR.search(sentence):
-                continue
-            if abbreviation:
-                code = abbreviation[1].upper()
-                phrase = re.match(r"(?:The )?([A-Za-z -]{4,65}?) \(" + code + r"\)", sentence)
-                if not phrase:
-                    phrase = re.match(code + r" \(([A-Za-z -]{4,65})\)", sentence)
-                if not phrase or "".join(w[0] for w in phrase[1].split()).upper() != code:
+                sentence = general_sentence(plan.topic, sentence, tokens, causal, abbreviation)
+                if not sentence:
+                    rejected["predicate"] += 1
                     continue
-                sentence = f"{code} stands for {phrase[1]}."
+                claim = web_evidence.numeric_claim(plan.topic, sentence)
+                brief = concise(sentence, tokens, causal)
+
+            # A conflicting assertion matters even when it cannot fit a brief.
             if claim:
                 claims.add(claim)
-            matches.append((score + web_evidence.authority(url, tokens), sentence, url, label))
-    if len(claims) > 1:
+            if not brief:
+                rejected["brief"] += 1
+                continue
+            rank = (score, web_evidence.authority(url, tokens), brief == sentence)
+            if url not in matches or rank > matches[url][0]:
+                matches[url] = rank, sentence, label, brief
+    if len(claims) > 1 or any(claim in denial for claim in claims for denial in denials):
+        rejected["conflict"] += 1
         raise Conflict
-    for _, sentence, url, label in sorted(matches, key=lambda m: m[0], reverse=True):
-        brief = concise(sentence, tokens, causal)
-        if brief:
-            return f"{sentence} [1]\n[1] {label}.", [url], brief
-    raise missing
+    if not matches:
+        raise missing
+    stats["evidence_accepted"] = len(matches)
+    url = max(matches, key=lambda u: matches[u][0])
+    _, sentence, label, brief = matches[url]
+    return f"{sentence} [1]\n[1] {label}.", [url], brief
+
+
+def general_sentence(topic, sentence, tokens, causal, abbreviation):
+    if causal and not re.search(
+            r"\b(?:because|due to|caused by|occurs? when|result(?:s|ing)? from|owing to|explained by)\b",
+            sentence, re.I):
+        return None
+    if re.match(r"how (?:do|does|did|can|is|are) ", topic) and not re.search(
+            r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)",
+            sentence, re.I):
+        return None
+    if topic.startswith("which ") and len(tokens) == 2:
+        noun, adjective = tokens
+        if adjective.endswith("est") and not re.search(
+                rf"\b{adjective} {noun}\b|\b{noun} is the {adjective}\b", sentence, re.I):
+            return None
+    if topic.startswith("how ") and " generate " in topic:
+        subject = topic.split(" generate ")[0].split(" ", 2)[-1].removeprefix("a ")
+        if not re.match(r"(?:an? |the )?" + re.escape(subject) + r"\b", sentence, re.I):
+            return None
+    if " known as " in topic and not re.search(r"\b(?:known|called|nicknamed|dubbed)\b", sentence, re.I):
+        return None
+    if (topic.startswith("when ") or " date " in topic) and not YEAR.search(sentence):
+        return None
+    if abbreviation:
+        code = abbreviation[1].upper()
+        phrase = re.match(r"(?:The )?([A-Za-z -]{4,65}?) \(" + code + r"\)", sentence)
+        if not phrase:
+            phrase = re.match(code + r" \(([A-Za-z -]{4,65})\)", sentence)
+        if not phrase or "".join(w[0] for w in phrase[1].split()).upper() != code:
+            return None
+        sentence = f"{code} stands for {phrase[1]}."
+    return sentence
 
 
 def concise(sentence, tokens, causal):

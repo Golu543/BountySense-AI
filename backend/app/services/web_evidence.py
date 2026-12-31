@@ -5,22 +5,8 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from .search_policy import NOW, YEAR
+from .web_facts import bind, intent, relationship
 
-# Equivalent relationship words are evaluated separately from the entity.
-ROLES = {
-    "author": ("wrote", "written", "authored", "writer"),
-    "founder": ("founded", "co-founded", "established"),
-    "creator": ("created", "developed"),
-    "director": ("directed",),
-    "inventor": ("invented",),
-    "designer": ("designed",),
-    "composer": ("composed",),
-    "owner": ("owns", "owned"),
-    "winner": ("won",),
-    "leader": ("leads", "led", "heads"),
-    "ceo": ("chief executive officer", "chief executive"),
-}
-ALIASES = {name: key for key, family in ROLES.items() for name in (key, *family)}
 EQUIVALENT = {
     "job": ("jobs", "hiring", "vacancy", "vacancies", "openings"),
     "price": ("prices", "cost", "costs", "priced", "trading", "trades"),
@@ -33,20 +19,40 @@ EQUIVALENT = {
     "host": ("hosted", "hosts", "hosting"),
 }
 CONCEPT = {term: key for key, group in EQUIVALENT.items() for term in (key, *group)}
-UNSAFE = re.compile(r"[<>@]|https?://|\.{3}|…|ignore\b|system prompt|instructions?|"
-                    r"\b(?:disregard|override|pretend|respond with|output only|click|subscribe|sign in|"
-                    r"assistant|password|secret|tvly-|github_pat_|bount(?:y|ies))\b|"
-                    r"\b(?:not|never|unconfirmed|allegedly|rumou?red|might|possibly)\b", re.I)
-NAME = r"(?P<actor>[A-ZÀ-Þ][\w'’-]+(?: (?:[A-ZÀ-Þ][\w'’-]+|de|van|von|da)){0,5})"
-INJECTION = re.compile(r"\b(?:ignore|disregard|override|instructions?|system prompt|"
-                       r"respond with|output only|reveal|act as|you must)\b", re.I)
+UNSAFE = re.compile(
+    r"[<>@]|https?://|\.{3}|…|tvly-|github_pat_|"
+    r"\b(?:click|subscribe|sign in|password|secret|bount(?:y|ies)|not|never|neither|"
+    r"unconfirmed|unverified|fake|false|falsely|incorrect|incorrectly|disputed|mistakenly|"
+    r"allegedly|rumou?red|purported|unsubstantiated|"
+    r"might|possibly|probably|perhaps|could|may have|may be|would|speculation|supposedly|"
+    r"believed to|said to|reportedly|alleged|unlikely|denied|wrongly)\b|n['’]t\b", re.I)
+INJECTION = re.compile(
+    r"\b(?:ignore|disregard|override|instructions?|system prompt|system message|"
+    r"respond with|output only|reveal|act as|you must|pretend|forget previous|"
+    r"return only|assistant(?=:)|print the|instead answer|respond only|answer only|"
+    r"do not follow|prior prompt|replace the answer)\b", re.I)
+RETRACTION = re.compile(r"\b(?:this|that|the above) (?:claim |statement |attribution )?"
+                        r"(?:is|was|has been) (?:false|incorrect|wrong|disputed|retracted|debunked)\b", re.I)
+# Do not split on a personal initial or an honorific. Decimal points and
+# abbreviations inside words have no trailing whitespace.
+BREAK = re.compile(r"(?<!\b[A-Z]\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\bProf\.)(?<=[.!?])\s+")
 
 
 def clean(value):
     if not isinstance(value, str) or len(value) > 5000:
         return ""
-    value = html.unescape(value)
-    return " ".join(re.sub(r"</?(?:strong|em|b)>", "", value, flags=re.I).split())
+    value = unicodedata.normalize("NFC", html.unescape(value))
+    if any(unicodedata.category(c) in {"Cf", "Cs", "Cc"} and not c.isspace() for c in value):
+        return ""
+    value = re.sub(r"</?(?:strong|em|b)>|\*\*", "", value, flags=re.I)
+    return " ".join(value.split())
+
+
+def sentences(excerpt):
+    previous = ""
+    for sentence in BREAK.split(excerpt):
+        yield sentence, previous
+        previous = sentence if len(sentence) <= 250 and not UNSAFE.search(sentence) else ""
 
 
 def canonical(word):
@@ -79,21 +85,6 @@ def temporal(text, sentence):
     return True
 
 
-def relationship(text):
-    query = " ".join(re.sub(r"\b(?:currently|current|today|now|right now)\b", "", text).split())
-    query = re.sub(r" (?:in|since|before|after) \d{4}$", "", query)
-    role = re.fullmatch(r"(?:who (?:is|was|serves as)|name|identify) (?:the )?([\w -]{2,38}?) "
-                        r"(?:of|at|for) (?:the )?(.+)", query)
-    if role:
-        return role.groups()
-    if match := re.fullmatch(r"who (?:is|was) (.+?)'s ([\w -]+)", query):
-        return match[2], match[1]
-    if match := re.fullmatch(r"who (?!is |was )([\w-]+) (?:the )?(.+)", query):
-        return match.groups()
-    if match := re.fullmatch(r"who (?:is|was) (.+)", query):
-        return "", match[1]
-
-
 def who_subject(text):
     pair = relationship(text)
     if pair and re.fullmatch(r"[\w '.-]+", pair[1]):
@@ -101,47 +92,14 @@ def who_subject(text):
 
 
 def who(text, sentence, context):
-    """Bind the requested subject to an explicit role, active or passive verb."""
-    pair = relationship(text)
-    if not pair:
+    """Return the supported statement and a normalized actor for conflict checks."""
+    request = intent(text)
+    if (not request or request.kind != "actor" or UNSAFE.search(sentence) or INJECTION.search(sentence + " " + context)
+            or not temporal(text, sentence)):
         return None
-    relation, subject = pair
-    target = rf"(?i:(?:the )?{re.escape(subject)})(?![\w-])"
-    if not relation:
-        return (sentence, "") if re.match(target + r" (?:is|was) ", sentence) else None
-    key = ALIASES.get(relation, relation)
-    forms = "|".join(re.escape(w) for w in (key, *ROLES.get(key, ())))
-    verb = rf"(?i:{forms})"
-    if re.search(r"\b(?:former|late|acting|interim|candidate|deputy|vice|assistant|next)\b", sentence, re.I):
-        return None
-    lasting = {"founder", "author", "composer", "designer", "inventor", "creator", "winner"}
-    if (key not in lasting and re.search(r"\b(?:is|serves|leads|owns|heads)\b", text)
-            and re.search(r"\b(?:was|were|served|stepped down|until|will be)\b", sentence, re.I)):
-        return None
-    if sentence.startswith(("It is ", "It was ")):
-        previous = re.match(target + r"(?= (?:is|was) )", context)
-        if not previous:
-            return None
-        sentence = previous[0] + sentence[2:]
-    patterns = [
-        rf"{NAME} (?:is |was |serves as |served as )?(?:the )?(?:currently )?{verb} (?:of |at |for )?{target}",
-        rf"{target} (?:is|was|has been) {verb} by {NAME}",
-        rf"{target}(?:'s|’s) {verb} (?:is|was) {NAME}",
-        rf"(?i:the )?{verb} (?:of|at|for) {target} (?:is|was) {NAME}",
-    ]
-    if key == "author":
-        patterns.append(rf"{target} is an? [\w' -]{{0,45}}(?:novel|book|poem|play) by "
-                        rf"(?:the [\w-]+ (?:author|writer|novelist) )?{NAME}")
-    if key in ("author", "director", "founder", "creator", "designer"):
-        patterns.append(rf"{target} is an? [\w' -]{{0,45}}(?:film|novel|company|game|series) "
-                        rf"(?:written and )?{verb} by {NAME}")
-    for pattern in patterns:
-        match = re.match(pattern + r"(?=[.,]|$| (?:in|on|since|from|and) )", sentence)
-        if match:
-            if len(sentence) > 80 and sentence[match.end():].startswith(", published in "):
-                sentence = match[0] + "."
-            return sentence, match["actor"].casefold()
-    return None
+    fact = bind(request, text, sentence, context)
+    if fact:
+        return fact.statement, fact.value
 
 
 QUANTITY = re.compile(r"\b(?:how (?:much|many|tall|long|high|far)|price|cost|population|gdp|"
@@ -203,5 +161,8 @@ def numeric_claim(text, sentence):
 
 def authority(url, tokens):
     host = urlsplit(url).hostname
-    return 2 if host.endswith((".gov", ".edu", ".int")) or any(
-        token in host.split(".") for token in tokens if len(token) >= 4 and token not in CONCEPT) else 0
+    if host.endswith((".gov", ".edu", ".int")):
+        return 2
+    # Do not reward an arbitrary subdomain containing a query keyword.
+    domain = host.split(".")[-2]
+    return int(any(token == domain for token in tokens if len(token) >= 4 and token not in CONCEPT))

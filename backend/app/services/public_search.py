@@ -271,6 +271,8 @@ class PublicSearch:
                     return result
             except web.Conflict:
                 miner_trace.mark(conflict=True)
+                if category == "tavily":
+                    miner_trace.mark(tavily_status="conflict")
                 raise Missing from None
             except Missing:
                 if category == "web" and not self.tavily:
@@ -409,6 +411,8 @@ class PublicSearch:
                 options = {"json": params, "headers": {"X-Subscription-Token": self.web_key}}
             miner_trace.mark(upstream_attempted=True)
             async with client.stream(method, url, **options) as response:
+                if plan.category in ("web", "fulltext", "expansion", "phrase"):
+                    miner_trace.retrieval(plan.category)["http_status"] = response.status_code
                 if quota is not None:
                     quota.observe("core", response)
                 if response.status_code in (403, 429) or "retry-after" in response.headers:

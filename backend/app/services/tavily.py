@@ -82,15 +82,22 @@ def validate(raw):
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError
     rows = data["results"]
+    stats = miner_trace.retrieval("tavily")
+    stats["results_returned"] = len(rows)
     if len(rows) > LIMIT:
         raise ValueError
+    valid = []
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("url"), str)
                 or not isinstance(row.get("content"), str)
-                or not isinstance(row.get("title", ""), str)
+                or row.get("title") is not None and not isinstance(row["title"], str)
                 or row.get("published_date") is not None and not isinstance(row["published_date"], str)):
-            raise ValueError
-    return rows
+            stats["rejected"]["schema"] += 1
+            continue
+        valid.append(row)
+    if rows and not valid:
+        raise ValueError
+    return valid
 
 
 class Client:
@@ -123,8 +130,10 @@ class Client:
                     headers = {"Authorization": "Bearer " + self._key, "Accept-Encoding": "identity"}
                     self.budget.reserve()
                     miner_trace.mark(upstream_attempted=True, tavily_attempted=True)
+                    stats = miner_trace.retrieval("tavily")
                     async with client.stream("POST", URL, json=payload(query), headers=headers) as response:
                         status = response.status_code
+                        stats["http_status"] = status
                         if status != 200:
                             reason = {401: "auth", 403: "auth", 402: "quota", 432: "quota",
                                       433: "quota", 429: "limited", 434: "capacity"}.get(status, "http")

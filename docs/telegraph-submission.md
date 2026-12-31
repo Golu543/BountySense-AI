@@ -224,9 +224,11 @@ Invoke-RestMethod 'https://devnode.telegraphprotocol.com/api/miners/7843/validat
 ```
 
 Only after separate spending approval, wait for a quiet rolling minute.
-The following check makes up to five search requests, stops on the first
-error and never triggers validation. Honor Retry-After. Review each fact,
-source URL and date manually. Replace the time window if inspecting older logs.
+The check records individual 404 and 422 responses and continues up to the
+approved count. It stops on provider limits, authentication failures and
+other errors. Honor Retry-After. Add `-Review` to grade each citation and
+fact manually. HTTP success alone leaves an answer unreviewed. The script
+never triggers validation.
 
 ```powershell
 $since = [DateTime]::UtcNow.AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -236,7 +238,10 @@ railway logs --environment production --since $since --until $until --filter min
 ```
 
 Check provider, fallback, tavily_attempted, tavily_status and cache_hit
-by request ID. Count attempts as a conservative credit estimate and
+by request ID. The retrieval object separates per-provider HTTP status,
+returned and normalized results, evaluated sentences, rejection counts
+and accepted source counts. It omits queries, snippets and URLs.
+Count attempts as a conservative credit estimate and
 reconcile with the provider dashboard. A cooldown can follow authentication,
 quota or rate errors. A budget refusal occurs before a paid call.
 

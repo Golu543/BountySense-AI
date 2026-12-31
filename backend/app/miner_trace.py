@@ -1,4 +1,5 @@
 """Allowlisted Miner request metadata. No client-supplied strings in logs."""
+from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
@@ -16,6 +17,16 @@ def mark(**fields):
     trace = current.get()
     if trace is not None:
         trace.update(fields)
+
+
+def retrieval(provider):
+    """Per-request counters only. Provider and rejection labels are internal constants."""
+    trace = current.get()
+    records = trace.setdefault("retrieval", {}) if trace is not None else {}
+    if provider not in records:
+        records[provider] = dict(http_status=None, results_returned=0, results_normalized=0,
+                                 candidate_sentences=0, rejected=Counter(), evidence_accepted=0)
+    return records[provider]
 
 
 def validation(exc):
@@ -37,7 +48,7 @@ class Trace:
                 or scope["path"] not in ("/miner/v1/search", "/api/miner/v1/search")):
             return await self.app(scope, receive, send)
         trace = dict(timestamp=datetime.now(timezone.utc).isoformat(), endpoint=scope["path"],
-                     route=None, validation_fields=[], rejection=None, upstream_attempted=False,
+                     route=None, provider=None, validation_fields=[], rejection=None, upstream_attempted=False,
                      status=500, request_id=uuid4().hex)
         token = current.set(trace)
         start = time.perf_counter()
@@ -47,6 +58,10 @@ class Trace:
                 headers = MutableHeaders(scope=message)
                 trace["status"] = message["status"]
                 headers["x-request-id"] = trace["request_id"]
+                # A successful fallback can otherwise hide a paid-provider stop condition.
+                if trace.get("tavily_status") in {"auth", "quota", "limited", "cooldown",
+                                                 "budget", "budget_invalid", "capacity"}:
+                    headers["x-search-limited"] = "1"
             await send(message)
 
         try:
