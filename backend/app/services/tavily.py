@@ -60,9 +60,9 @@ class Budget:
             db.execute("INSERT OR REPLACE INTO quota VALUES('tavily',?)", (json.dumps(updated),))
 
 
-def payload(query):
+def payload(query, *, candidate=False):
     body = dict(query=query, topic="general", search_depth="basic", max_results=LIMIT,
-                auto_parameters=False, include_raw_content=False, include_answer=False,
+                auto_parameters=False, include_raw_content=False, include_answer="basic" if candidate else False,
                 include_images=False, include_published_date=True)
     now = datetime.now(timezone.utc)
     hint, start, end = window(query, now)
@@ -83,7 +83,7 @@ def payload(query):
     return body
 
 
-def validate(raw):
+def validate(raw, *, candidate=False):
     data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError
@@ -100,6 +100,13 @@ def validate(raw):
                 or row.get("published_date") is not None and not isinstance(row["published_date"], str)):
             stats["rejected"]["schema"] += 1
             continue
+        # Never expose generated prose to the renderer. At most signal an
+        # exact source-span match, after discarding provider-supplied flags.
+        row.pop("_hint", None)
+        hint = data.get("answer")
+        if (candidate and isinstance(hint, str) and 8 <= len(hint) <= 300
+                and hint in row["content"]):
+            row["_hint"] = hint
         valid.append(row)
     if rows and not valid:
         raise ValueError
@@ -107,7 +114,8 @@ def validate(raw):
 
 
 class Client:
-    def __init__(self, key, budget, transport=None):
+    def __init__(self, key, budget, transport=None, *, candidate=False):
+        self.candidate = candidate
         self._key = key
         self.budget = budget
         self.transport = transport
@@ -122,7 +130,8 @@ class Client:
         daily = limit("TAVILY_DAILY_LIMIT", 25)
         monthly = limit("TAVILY_MONTHLY_LIMIT", 750)
         if daily and monthly:
-            return cls(key, Budget(store, daily, monthly))
+            return cls(key, Budget(store, daily, monthly),
+                       candidate=os.getenv("TAVILY_BASIC_ANSWER") == "1")
 
     async def search(self, query):
         try:
@@ -137,7 +146,8 @@ class Client:
                     self.budget.reserve()
                     miner_trace.mark(upstream_attempted=True, tavily_attempted=True)
                     stats = miner_trace.retrieval("tavily")
-                    async with client.stream("POST", URL, json=payload(query), headers=headers) as response:
+                    body = payload(query, candidate=self.candidate)
+                    async with client.stream("POST", URL, json=body, headers=headers) as response:
                         status = response.status_code
                         stats["http_status"] = status
                         if status != 200:
@@ -155,7 +165,7 @@ class Client:
                             if len(raw) + len(chunk) > MAX_BYTES:
                                 raise ValueError
                             raw.extend(chunk)
-                        rows = validate(raw)
+                        rows = validate(raw, candidate=self.candidate)
                         if any(self._key in str(value) for row in rows for value in row.values()):
                             raise ValueError
                         return rows

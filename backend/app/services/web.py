@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from .. import miner_trace
-from . import reference, web_evidence, web_facts, web_updates
+from . import reference, web_evidence, web_facts, web_updates, web_context
 from .search_policy import (NOW, PERIOD, VOLATILE, YEAR, dated, passage_in_window,
                             safe_link, sensitive, window, without_period)
 from .telegraph import plain_brief
@@ -54,6 +54,7 @@ def topic_terms(text):
     text = re.sub(r"^(?:what (?:are|is) )?(?:the )?(?:common|known) (?=.+ issues?\b)", "", text)
     text = re.sub(r"^(?:what (?:are|is) )?(?:the )?(?:latest |recent )?"
                   r"(?:advances|developments|updates|headlines|news) (?:on|in|about|for) ", "", text)
+    text = re.sub(r"^what is (?:the )?(?:purpose|function|role) of ", "", text)
     return terms(text)
 
 
@@ -219,6 +220,10 @@ def evidence(plan, data, missing):
         normalized.add(index)
         stats["results_normalized"] = len(normalized)
         passages = list(web_evidence.passages(excerpt))
+        # A result title can scope only the opening passage of unsectioned text.
+        if passages and not re.search(r"(?m)^\s*#{1,6}\s", excerpt):
+            _, first, previous, cells = passages[0]
+            passages[0] = title, first, previous, cells
         if software:
             if re.search(r"\b(?:withdrawn|yanked|not (?:yet )?(?:released|available)|cancelled)\b", cleaned, re.I):
                 rejected["withdrawn"] += 1
@@ -239,7 +244,8 @@ def evidence(plan, data, missing):
                     denials.append(sentence.casefold())
                 rejected["unsafe_or_uncertain"] += 1
                 continue
-            if not web_evidence.temporal(plan.topic, sentence):
+            term = web_facts.tenure(request, topic, sentence) if not cells else None
+            if not term and not web_evidence.temporal(plan.topic, sentence):
                 stats["details"]["year_or_tense"] += 1
                 rejected["date"] += 1
                 continue
@@ -248,6 +254,9 @@ def evidence(plan, data, missing):
                 stats["details"]["passage_date"] += 1
                 continue
 
+            hint = plan.category == "tavily" and data[index].get("_hint") == sentence
+            if not (request or software or research or cells):
+                sentence = web_context.expand(topic, sentence, heading, context, tokens, terms)
             if cells and not request:
                 rejected["table"] += 1
                 continue
@@ -255,8 +264,10 @@ def evidence(plan, data, missing):
                 if software:
                     fact = web_updates.release(software, sentence, url)
                 elif request:
-                    fact = (web_facts.table_fact(request, heading, cells) if cells else
-                            web_facts.bind(request, topic, sentence, context, heading))
+                    if cells:
+                        fact = web_facts.table_fact(request, heading, cells)
+                    else:
+                        fact = term or web_facts.bind(request, topic, sentence, context, heading)
                 else:
                     fact = publication
                 if not fact:
@@ -300,7 +311,7 @@ def evidence(plan, data, missing):
             if not brief:
                 rejected["brief"] += 1
                 continue
-            rank = (score, web_evidence.authority(url, tokens), brief == sentence)
+            rank = (score, web_evidence.authority(url, tokens), brief == sentence, hint)
             if url not in matches or rank > matches[url][0]:
                 matches[url] = rank, sentence, label, brief
     individuals = {person for claim in claims for person in (claim if isinstance(claim, frozenset) else [claim])}
@@ -326,6 +337,12 @@ def general_sentence(topic, sentence, tokens, causal, abbreviation):
             r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)"
             r"|^to [^,]{3,90}, (?:use|run|open|select|install|add|set|choose|enable|check)\b",
             sentence, re.I)):
+        return None
+    purpose = re.fullmatch(r"what is (?:the )?(?:purpose|function|role) of (?:the |an? )?(.+)", topic)
+    if purpose and not re.match(
+            rf"(?:the |an? )?{re.escape(purpose[1])} (?:is (?:used|designed) (?:for|to)|"
+            r"helps|allows|enables|uses|provides|serves|converts|transfers|indicates|measures|prevents|protects)\b",
+            sentence, re.I):
         return None
     if topic.startswith("which ") and len(tokens) == 2:
         noun, adjective = tokens

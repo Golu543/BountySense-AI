@@ -15,6 +15,7 @@ from time import perf_counter
 import httpx
 
 from .evidence_cases import CASES, HOLDOUT
+from . import context_cases
 
 
 def setup(directory):
@@ -74,10 +75,16 @@ async def request(directory, number, question, results, failure=None, paper=None
     return response, calls, ms, capture.trace
 
 
-async def evaluate(directory, subset, details):
+async def evaluate(directory, subset, details, extended=False):
     times, status, total, providers = [], Counter(), Counter(), Counter()
-    for i, case in enumerate(CASES, 1):
-        if (i in HOLDOUT) != (subset == "holdout"):
+    cases = list(CASES)
+    held = set(HOLDOUT)
+    if extended:
+        cases.extend(context_cases.MAIN)
+        held.update(range(len(cases) + 1, len(cases) + 1 + len(context_cases.HOLDOUT)))
+        cases.extend(context_cases.HOLDOUT)
+    for i, case in enumerate(cases, 1):
+        if (i in held) != (subset == "holdout"):
             continue
         results = []
         for n, (host, title, text, age) in enumerate(case.rows):
@@ -119,7 +126,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--subset", choices=("main", "holdout"), default="main")
     parser.add_argument("--details", action="store_true")
+    parser.add_argument("--extended", action="store_true")
     args = parser.parse_args()
     with TemporaryDirectory() as directory:
         setup(directory)
-        asyncio.run(evaluate(directory, args.subset, args.details))
+        asyncio.run(evaluate(directory, args.subset, args.details, args.extended))

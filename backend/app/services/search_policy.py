@@ -23,9 +23,32 @@ UNSAFE_PARAM = re.compile(
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", re.I | re.ASCII)
 
 
+# Only exempt a public compound, never the rest of the query. In particular
+# "private network" must not hide a following address, key or credential.
+PUBLIC_TERM = re.compile(
+    r"\b(?:private (?:equity|sector|enterprise|companies|cloud|schools?|browsing|networks?|property)|"
+    r"personal (?:computers?|computing|finance|development|protective equipment)|"
+    r"secret (?:ballots?|service)|(?:coal|gold|copper|silver|salt) mines?|"
+    r"our (?:solar system|galaxy|planet|universe)|"
+    r"e-?mail (?:filtering|protocols?|encryption|marketing|delivery|clients?|servers?))\b", re.I)
+PUBLIC_HOWTO = re.compile(
+    r"^(how (?:do|can|should) i (?:improve|optimize|debug|speed up|update|test|install|configure)) "
+    r"my (?=(?:(?:python|java|javascript|rust|react|docker|linux|web) )?"
+    r"(?:code|app|website|application|project|container|computer|browser)(?:\?|$))", re.I)
+
+
+def public_terms(text):
+    return PUBLIC_HOWTO.sub(r"\1 ", text)
+
+
 def sensitive(text):
     normalized = unicodedata.normalize("NFKC", text)
-    return bool(PRIVATE.search(normalized) or re.search(
+    screened = PUBLIC_TERM.sub(" ", public_terms(normalized))
+    if screened != normalized and re.search(
+            r"\b(?:address|keys?|identifiers?|history of my|records?|accounts?|contacts?|details of)\b",
+            screened, re.I):
+        return True
+    return bool(PRIVATE.search(screened) or re.search(
         r"[@\\|<>]|://|(?:^|\s)(?:www\.|//|\.\./)|%[a-f0-9]{2}", normalized, re.I)
         or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in normalized))
 

@@ -33,7 +33,7 @@ PREDICATES = {
 PREDICATE = {term: key for key, group in PREDICATES.items() for term in (key, *group)}
 UNSAFE = re.compile(
     r"[<>@]|https?://|\.{3}|…|tvly-|github_pat_|"
-    r"\b(?:click|subscribe|sign in|password|secret|bount(?:y|ies)|not|never|neither|"
+    r"\b(?:click|subscribe|sign in|password|secret(?! ballots?\b)|bount(?:y|ies)|not|never|neither|"
     r"unconfirmed|unverified|fake|false|falsely|incorrect|incorrectly|disputed|mistakenly|"
     r"allegedly|rumou?red|purported|unsubstantiated|"
     r"might|possibly|probably|perhaps|could|may have|may be|would|speculation|supposedly|"
@@ -157,6 +157,39 @@ MODIFIERS = {"open", "available", "public", "online", "published", "main", "impo
              "month", "week", "year", "past", "last", "days", "date", "developments", "updates"}
 
 
+SMALL_NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+COUNT = r"(?:\d+(?:,\d{3})*|" + "|".join(SMALL_NUMBERS) + r")"
+
+
+def count_value(text, sentence):
+    match = re.fullmatch(r"how many ([\w -]{2,40}) (?:does|do|are in|are there in) (.+?)(?: have)?", text)
+    if not match:
+        return None
+    noun, entity = map(re.escape, match.groups())
+    quantity = rf"({COUNT}) (?:known |available |confirmed )?{noun}\b"
+    amount = re.match(rf"(?:the )?{entity} (?:has|have|contains?|includes?|hosts?|offers?) {quantity}", sentence, re.I)
+    if not amount:
+        amount = re.match(rf"(?:there are |the )?{quantity} (?:of|in|at|orbit) {entity}\b", sentence, re.I)
+    if not amount:
+        return ""
+    raw = amount[1].lower()
+    return str(SMALL_NUMBERS.index(raw)) if raw in SMALL_NUMBERS else raw.replace(",", "")
+
+
+def comparison_value(text, sentence):
+    """For binary choices bind both arguments and the requested direction."""
+    match = re.fullmatch(r"which is ([a-z]{3,18}er)[,:]? ([\w -]{1,48}) or ([\w -]{1,48})", text)
+    if not match:
+        return None
+    adjective, left, right = match.groups()
+    for first, second in ((left, right), (right, left)):
+        if first != second and re.fullmatch(
+                rf"{re.escape(first)} is (?:much |slightly )?{adjective} than {re.escape(second)}\.",
+                sentence, re.I):
+            return first
+    return ""
+
+
 def relevance(text, tokens, sentence, context, terms, details=None):
     """Require direct entity and relation evidence, scoring supporting context separately."""
     def reject(reason):
@@ -164,6 +197,9 @@ def relevance(text, tokens, sentence, context, terms, details=None):
             details[reason] += 1
         return 0
 
+    choice = comparison_value(text, sentence)
+    if choice is not None:
+        return 3 * len(tokens) if choice else reject("comparison")
     technical = re.search(r"\b(?:fix|resolve|debug|troubleshoot|build|import|performance|compatibility)\b", text)
 
     def concept(token):
@@ -195,8 +231,10 @@ def relevance(text, tokens, sentence, context, terms, details=None):
         return 0
     if "population" in required and not re.search(r"\b(?:population|inhabitants|residents)\b", sentence, re.I):
         return 0
-    if QUANTITY.search(text) and not re.search(r"\d", YEAR.sub("", sentence)):
-        return 0
+    if QUANTITY.search(text):
+        value = count_value(text, sentence)
+        if value == "" or (value is None and not re.search(r"\d", YEAR.sub("", sentence))):
+            return reject("quantity")
     if re.search(r"\b(?:price|cost|salary)\b", text) and not re.search(
             r"[$£€₹]\s*\d|\d[\d.,]*\s*(?:dollars?|euros?|usd|eur|gbp|inr)\b", sentence, re.I):
         return 0
@@ -232,6 +270,16 @@ def relevance(text, tokens, sentence, context, terms, details=None):
 
 
 def numeric_claim(text, sentence):
+    if value := comparison_value(text, sentence) or count_value(text, sentence):
+        return value
+    if match := re.fullmatch(r"what is (?:the )?(currency|capital|official language|main ingredient) (?:of|in) (.+)", text):
+        entity = re.escape(match[2])
+        attribute = match[1]
+        value = re.fullmatch(
+            rf"(?:the )?(?:{entity}['’]s {attribute}|{attribute} (?:of|in) {entity}) is (?:the )?(.+)\.",
+            sentence, re.I)
+        if value:
+            return value[1].casefold()
     if QUANTITY.search(text) or text.startswith("when "):
         values = re.findall(r"\b\d+(?:\.\d+)?\b", sentence.replace(",", ""))
         if len(values) == 1:

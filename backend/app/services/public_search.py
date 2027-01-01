@@ -13,6 +13,7 @@ from urllib.parse import quote
 import httpx
 
 from .miner_query import Unsupported, discovery, parse
+from .search_policy import public_terms
 from .. import miner_trace
 from . import organization, rates, recent, records, reference, tavily, web, web_evidence, web_updates
 from .telegraph import SearchAnswer, plain_brief
@@ -57,7 +58,7 @@ def normalized(query):
     query = re.sub(r"^which region is ", "what region is ", query, flags=re.I)
     query = re.sub(r"^which version of ([a-z0-9._-]+) is (?:the )?latest on pypi$",
                    r"latest pypi version of \1", query, flags=re.I)
-    return query
+    return public_terms(query)
 
 
 def route(query, *, web_enabled=False):

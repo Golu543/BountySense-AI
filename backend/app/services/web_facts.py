@@ -216,7 +216,8 @@ def bind_actor(key, target, clause, question):
     if key not in ROLES or re.search(
             r"\b(?:former|acting|interim|candidate|deputy|vice|assistant|next|proposed)\b", clause, re.I):
         return None
-    if key in {"leader", "owner", "president", "chair", "ceo", "prime minister", "mayor"}:
+    if key in {"leader", "owner", "president", "chair", "ceo", "prime minister", "mayor"} or (
+            key == "director" and "current" in question):
         if re.search(r"\b(?:is|serves|leads|owns|heads)\b", question) and re.search(
                 r"\b(?:was|were|served|led|owned|stepped down|until|will be)\b", clause, re.I):
             return None
@@ -358,10 +359,35 @@ def consistent(values, request):
     return any(all(group <= candidate for group in groups) for candidate in groups)
 
 
+def tenure(request, question, sentence):
+    """Only an explicit term of office can cover an unmentioned interior year."""
+    if not request or request.kind != "actor" or request.predicate not in {
+            "ceo", "president", "chair", "director", "mayor", "prime minister", "leader"}:
+        return None
+    year = re.fullmatch(r"who was .+ in (\d{4})", question)
+    if not year:
+        return None
+    role = ROLES[request.predicate][0]
+    target = re.escape(request.subject)
+    match = re.fullmatch(
+        rf"{ACTOR} (?:served as|was) (?:the )?(?i:{role}) (?:of|at) (?:the )?(?i:{target}) "
+        r"from (\d{4}) to (\d{4})\.", sentence)
+    if (match and match[2] <= year[1] <= match[3] and
+            not re.search(r"\b(?:vice|acting|interim|deputy|assistant|former)\b", sentence, re.I)
+            and (actor := name(match["actor"]))):
+        return Fact(sentence, unicodedata.normalize("NFC", actor.casefold()), sentence, 3)
+
+
 def bind(request, question, sentence, previous, heading=""):
     """Recognize a complete clause. No search for an arbitrary nearby name or date."""
     key = request.predicate
-    target = entity_pattern(request.subject, sentence, previous)
+    # An isolated expansion in the heading can define an acronym for the
+    # opening sentence. Do not feed arbitrary page titles into alias resolution.
+    definition = ""
+    if alias := re.fullmatch(r"([\w' -]{3,100}) \(([A-Z]{2,10})\)", heading):
+        if request.subject in {alias[1].lower(), alias[2].lower()}:
+            definition = heading
+    target = entity_pattern(request.subject, sentence, previous or definition)
     clause = sentence.removesuffix(".")
     intro = INTRO.match(clause)
     if intro:
@@ -372,6 +398,16 @@ def bind(request, question, sentence, previous, heading=""):
         if noun in {"agency", "company", "university", "institute", "organization", "bank"}:
             clause = re.sub(rf"^The {noun} ", lambda _: named + " ", clause)
             sentence = clause + "."
+    if not previous and (subject := heading_subject(target, heading)):
+        if clause.startswith("It "):
+            clause = subject + clause[2:]
+            sentence = clause + "."
+            strength = 2
+        elif request.kind == "actor" and key in ROLES and ROLES[key][2]:
+            if re.fullmatch(rf"(?i:{ROLES[key][2]}) by [^,;]{{2,100}}", clause):
+                clause = subject + " was " + clause[0].lower() + clause[1:]
+                sentence = clause + "."
+                strength = 2
     if clause.startswith("It "):
         # Resolve only an immediately preceding simple definition. A second
         # named subject or conjunction makes the antecedent ambiguous.
