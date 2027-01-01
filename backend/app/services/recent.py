@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta, timezone
 import re
 from urllib.parse import quote
 
+from .search_policy import PERIOD, window, without_period
+
 REPO = r"([a-z0-9][a-z0-9-]{0,38}/[a-z0-9][a-z0-9_.-]{0,99})"
 REPOSITORY = re.compile(
     r"(?:(?:what is the|show|list|find) )?(latest (?:stable )?(?:github )?(?:release|version)"
@@ -13,9 +15,27 @@ PAPER = re.compile(
     r"(?:papers|studies|research) (?:on|about) ([a-z][a-z0-9 -]{2,75}?)"
     r"(?: (?:published )?(?:since (20\d\d(?:-\d\d-\d\d)?)|(this month)))?")
 REPOS = ("release", "commits")
+# Project identities only. GitHub supplies the tag, publication time and URL.
+LANGUAGE_REPOS = {"rust": "rust-lang/rust", "julia": "julialang/julia"}
 
 
 def research(text):
+    relative = PERIOD.search(text)
+    if relative:
+        # Crossref dates have day precision. Skip a partial first date and
+        # leave sub-day queries to providers with publication timestamps.
+        base = PAPER.fullmatch(without_period(text).removesuffix(" published"))
+        if (not base or base[3] or base[4] or relative["unit"] in {"minute", "hour"}
+                or re.search(r"\b(?:not|without|except|since|after|before|20\d\d)\b", base[2])):
+            return None
+        now = datetime.now(timezone.utc)
+        _, start, end = window(text, now)
+        first = start.date()
+        if start.time() != datetime.min.time():
+            first += timedelta(days=1)
+        if first <= end.date() and (now.date() - first).days <= 5 * 365:
+            return base[2], first.isoformat() + ("/" + str(end.date()) if end.date() < now.date() else "")
+        return None
     period = re.fullmatch(r"(.+?) (?:published )?(?:between|from) (20\d\d) (?:and|to) (20\d\d)", text)
     if period:
         today = datetime.now(timezone.utc).date()
@@ -81,6 +101,8 @@ def repository(plan, data, missing):
         if (data["draft"] is not False or data["prerelease"] is not False
                 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_/-]{0,99}", tag)
                 or any(part in ("", ".", "..") for part in tag.split("/"))):
+            raise missing
+        if plan.intent == "stable" and not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
             raise missing
         url = base + "/releases/tag/" + quote(tag, safe="/+")
         published = datetime.fromisoformat(data["published_at"])

@@ -16,11 +16,26 @@ def discovery(text):
     """Reserve bounty and developer filters, not every mention of a social issue."""
     if not TARGET.search(text):
         return False
+    # Keep financial and eligibility constraints in the closed grammar even
+    # when phrased as questions. Technical uses of "issues" and "tasks"
+    # (build errors, scheduling, API usage) do not imply paid work.
+    if ("$" in text or BOUND.search(text) or RANGE.search(text) or re.search(
+            r"\b(?:bount(?:y|ies)|paid|rewards?|usd|beginner|good first|low[ -]competition)\b", text)):
+        return True
+    if re.search(r"\b(?:available|apply|claim|unassigned)\b", text):
+        return True
+    if re.match(r"(?:how|why|when|where|can|does|do|is|are|explain|describe)\b", text):
+        return False
+    if re.match(r"(?:what|which)\b", text) and not re.search(
+            r"\b(?:find|show|list|open|opportunities)\b", text):
+        return False
+    if re.search(r"\b(?:common|known|troubleshoot(?:ing)?|debug(?:ging)?|performance|"
+                 r"compatibility|installation|build|dependency|import|runtime|async|background|"
+                 r"concurrent|scheduled|recurring) (?:[\w.-]+ ){0,2}(?:issues?|tasks?)\b", text):
+        return False
     words = set(re.findall(r"[\w.]+", text))
-    return bool(re.search(r"\bbount(?:y|ies)\b", text)
-                or words.intersection((*LANGUAGES, *SKILLS, "github", "developer", "developers",
-                                       "paid", "reward", "rewards", "beginner", "open-source"))
-                or "$" in text or TARGET.fullmatch(text))
+    return bool(words.intersection((*LANGUAGES, *SKILLS, "github", "developer", "developers"))
+                or TARGET.fullmatch(text))
 
 
 class Unsupported(ValueError):

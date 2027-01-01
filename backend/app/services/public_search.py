@@ -14,7 +14,7 @@ import httpx
 
 from .miner_query import Unsupported, discovery, parse
 from .. import miner_trace
-from . import organization, rates, recent, records, reference, tavily, web, web_evidence
+from . import organization, rates, recent, records, reference, tavily, web, web_evidence, web_updates
 from .telegraph import SearchAnswer, plain_brief
 
 BANK = records.BANK
@@ -64,9 +64,14 @@ def route(query, *, web_enabled=False):
     query = normalized(query)
     text = query.lower()
     if web.sensitive(text):
+        miner_trace.mark(route_rejection="sensitive")
         raise Unsupported("Sensitive or unsupported search terms.")
     if discovery(text):
-        parse(query)
+        try:
+            parse(query)
+        except Unsupported:
+            miner_trace.mark(route_rejection="discovery_filters")
+            raise
         return Route("bounty" if re.search(r"\bbount", text) else "developer", query)
     if magnitude := records.earthquake(text):
         return Route("quakes", magnitude)
@@ -77,6 +82,10 @@ def route(query, *, web_enabled=False):
     if match := recent.REPOSITORY.fullmatch(text):
         mode, repo = match.groups()
         return Route("commits" if "commit" in mode or "activity" in mode else "release", repo)
+    release = web_updates.release_query(text)
+    if (release and release[1] == "stable" and release[0] in recent.LANGUAGE_REPOS
+            and not re.search(r"\b(?:pypi|framework)\b", text)):
+        return Route("release", recent.LANGUAGE_REPOS[release[0]], "stable")
     if window := recent.research(text):
         return Route("dated", *window)
     if match := re.fullmatch(r"(?:what is (?:the )?)?capital of ([^\W\d_][\w '’-]{1,55})", text):
@@ -92,7 +101,8 @@ def route(query, *, web_enabled=False):
             return Route("current", name, "stable" if stable else "overview")
     if match := re.fullmatch(r"(?:(?:find|list|show) )?(?:academic |research )?(?:papers|studies) "
                              r"(?:on|about) ([a-z][a-z0-9 -]{2,75})", text):
-        if not re.search(r"\b(?:latest|recent|since|before|after|today|not|except|without|20\d\d)\b", match[1]):
+        if not web.PERIOD.search(text) and not re.search(
+                r"\b(?:latest|recent|since|before|after|today|not|except|without|20\d\d)\b", match[1]):
             return Route("academic", match[1])
     if match := re.fullmatch(r"(?:what is the )?income group of ([a-z][a-z '-]{1,55})", text):
         return Route("income", match[1])
@@ -109,6 +119,7 @@ def route(query, *, web_enabled=False):
         if not web_enabled and web.NOW.search(text) and web.headlines(text):
             return Route("news", text)
         return Route("web" if web_enabled else "fulltext", text)
+    miner_trace.mark(route_rejection="no_eligible_provider")
     raise Unsupported("Try a public subject, dated papers, PyPI version or GitHub owner/repository release.")
 
 
@@ -119,6 +130,14 @@ class Paused(Exception):
 
 class Missing(Exception):
     pass
+
+
+class EmptyIndex(Missing):
+    """A successful Tavily request returned no results."""
+
+
+class NoPassage(Missing):
+    """The provider returned a search document, but no passage could be cited."""
 
 
 def clean(value, size=300):
@@ -246,22 +265,31 @@ class PublicSearch:
         if plan.category == "reference":
             if plan.intent in ("overview", "person") and len(plan.topic.split()) > 1:
                 yield Route("title", plan.topic, plan.intent)
-        elif plan.category == "web" and web.eligible(text, False):
-            if web.NOW.search(text) and web.headlines(text):
-                yield Route("news", text)
-            elif not web.NOW.search(text):
+        elif plan.category in ("web", "fulltext") and web.eligible(text, False):
+            if plan.category == "web":
+                if web.NOW.search(text) and web.headlines(text):
+                    yield Route("news", text)
+                    return
                 yield Route("fulltext", text)
-        elif plan.category == "fulltext" and web.acronym(text):
-            yield Route("expansion", text)
-        elif plan.category == "fulltext" and not web.NOW.search(text):
-            if 2 <= len(web.terms(text)) <= 6 and " known as " not in text:
+            # At most one distinct keyless refinement. Never repeat an index call.
+            if web.acronym(text):
+                yield Route("expansion", text)
+            elif (not web.NOW.search(text) and 2 <= len(web.topic_terms(text)) <= 6
+                  and " known as " not in text):
                 yield Route("phrase", text)
 
     async def resolve(self, plan, query=None, quota=None):
         text = normalized(query).lower() if query else plan.topic
         failure = None
+        empty_index = False
+        refine = False
         for candidate in self.alternatives(plan, text):
             category = candidate.category
+            if category in ("expansion", "phrase") and not refine:
+                continue
+            if (plan.category == "web" and category == "fulltext" and not empty_index
+                    and web.NOW.search(text) and not web.PERIOD.search(text)):
+                continue
             if candidate != plan:
                 miner_trace.mark(fallback=category)
             try:
@@ -277,11 +305,15 @@ class PublicSearch:
                 if category == "tavily":
                     miner_trace.mark(tavily_status="conflict")
                 raise Missing from None
-            except Missing:
+            except Missing as exc:
                 if category == "web" and not self.tavily:
                     raise
                 if category == "tavily":
+                    empty_index = isinstance(exc, EmptyIndex)
                     miner_trace.mark(tavily_status="no_evidence")
+                if category == "fulltext" and isinstance(exc, NoPassage):
+                    # Rephrase a successful search, never retry an unavailable endpoint.
+                    refine = plan.category == "fulltext" or empty_index
             except tavily.Unavailable as exc:
                 miner_trace.mark(tavily_status=exc.reason)
                 failure = exc
@@ -355,6 +387,9 @@ class PublicSearch:
             params = {"format": "json", **({"mrnev": 1} if year == "latest" else {"date": year})}
         if plan.category == "tavily":
             data = await self.tavily.search(topic)
+            if not data:
+                miner_trace.retrieval("tavily")["rejected"]["empty_results"] += 1
+                raise EmptyIndex
             miner_trace.mark(tavily_status="ok")
         else:
             data = await self.fetch(plan, url, params, quota)
@@ -374,7 +409,7 @@ class PublicSearch:
             text, urls, brief = reference.introduction(
                 topic, {"query": {"pages": pages}}, Missing, Unsupported, plan.intent)
         elif plan.category in ("web", "tavily", "fulltext", "news", "expansion", "phrase"):
-            text, urls, brief = web.evidence(plan, data, Missing)
+            text, urls, brief = web.evidence(plan, data, NoPassage)
         elif plan.category in recent.REPOS:
             text, urls, brief = recent.repository(plan, data, Missing)
         else:

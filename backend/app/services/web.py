@@ -4,7 +4,8 @@ import re
 
 from .. import miner_trace
 from . import reference, web_evidence, web_facts, web_updates
-from .search_policy import NOW, VOLATILE, YEAR, dated, safe_link, sensitive, window
+from .search_policy import (NOW, PERIOD, VOLATILE, YEAR, dated, passage_in_window,
+                            safe_link, sensitive, window, without_period)
 from .telegraph import plain_brief
 
 BRAVE = "https://api.search.brave.com/res/v1/web/search"
@@ -46,8 +47,18 @@ def general(text):
                 or YEAR.search(text) or acronym(text) or PRODUCT.search(text))
 
 
+def topic_terms(text):
+    """Separate question framing and date constraints from the subject."""
+    text = without_period(text)
+    text = re.sub(r"^how (?:do|can|should) (?:i|we|you) ", "how ", text)
+    text = re.sub(r"^(?:what (?:are|is) )?(?:the )?(?:common|known) (?=.+ issues?\b)", "", text)
+    text = re.sub(r"^(?:what (?:are|is) )?(?:the )?(?:latest |recent )?"
+                  r"(?:advances|developments|updates|headlines|news) (?:on|in|about|for) ", "", text)
+    return terms(text)
+
+
 def news_topic(text):
-    words = [w for w in terms(text) if w not in {
+    words = [w for w in topic_terms(text) if w not in {
         "new", "this", "week", "developments", "headlines", "updates"}]
     return " ".join(words)
 
@@ -57,7 +68,7 @@ def headlines(text):
 
 
 def eligible(text, keyed):
-    if sensitive(text) or not terms(text):
+    if sensitive(text) or not topic_terms(text):
         return False
     if keyed:
         return True
@@ -65,7 +76,7 @@ def eligible(text, keyed):
         return False
     if NOW.search(text) and headlines(text):
         return bool(news_topic(text)) and not re.search(r"\b(?:from|published by|written by)\b", text)
-    if re.search(r"\b(?:current|latest|last)\b", text):
+    if re.search(r"\b(?:current|latest|last)\b", without_period(text)):
         # Offices and competitions need an entity, not just a generic noun.
         return len(terms(text)) > 1 and not re.search(r"\b(?:last (?:\w+ )?(?:tournament|match)|decision)$", text)
     return True
@@ -94,15 +105,16 @@ def request(plan):
         return BRAVE, body
     params = reference.parameters("")
     del params["titles"]
-    search = " ".join(terms(plan.topic))
+    search = " ".join(topic_terms(plan.topic))
     if match := acronym(plan.topic):
         search = ('intitle:' if plan.category == "expansion" else '') + match[1].upper()
-    if subject := web_evidence.who_subject(plan.topic):
+    if subject := web_evidence.who_subject(without_period(plan.topic)):
         search = 'intitle:"' + subject + '"'
     if " known as " in plan.topic:
         search = '"' + plan.topic.split(" known as ")[1] + '"'
     if plan.category == "phrase":
-        search = '"' + " ".join(terms(plan.topic)) + '"'
+        phrase = web_evidence.who_subject(plan.topic) or " ".join(topic_terms(plan.topic))
+        search = '"' + phrase + '"'
     params.update(generator="search", gsrsearch=search,
                   gsrnamespace=0, gsrlimit=4, exlimit=4, exchars=2000)
     return reference.API, params
@@ -117,6 +129,8 @@ def documents(plan, data, stats):
         rows = sorted(data.get("query", {}).get("pages", []), key=lambda x: x["index"])[:4]
     # Tavily can discard individually malformed rows at the schema boundary.
     stats["results_returned"] = max(stats["results_returned"], len(rows))
+    if not rows:
+        rejected["empty_results"] += 1
     for index, row in enumerate(rows):
         if plan.category in ("tavily", "web"):
             if not isinstance(row, dict) or not safe_link(row.get("url")):
@@ -125,6 +139,9 @@ def documents(plan, data, stats):
             valid, stamp = dated(row, limits)
             if not valid:
                 rejected["freshness"] += 1
+                reason = "missing_date" if not (row.get("page_age") or row.get("published_date")) else (
+                    "outside_window" if stamp else "invalid_date")
+                stats["details"][reason] += 1
                 continue
             if plan.category == "tavily":
                 label = "Search excerpt via Tavily" + (" dated " + stamp if stamp else "")
@@ -149,11 +166,8 @@ def documents(plan, data, stats):
 def evidence(plan, data, missing):
     if plan.category == "news":
         now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(days=7)
-        if "this week" in plan.topic:
-            cutoff = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0)
-        if "today" in plan.topic:
-            cutoff = now.replace(hour=0, minute=0, second=0)
+        _, start, end = window(plan.topic, now)
+        cutoff = max(start or now, now - timedelta(days=7))
         phrase = news_topic(plan.topic)
         for article in data.get("articles", [])[:10]:
             link, title = article.get("url"), article.get("title", "")
@@ -161,16 +175,21 @@ def evidence(plan, data, missing):
                 continue
             seen = datetime.strptime(article["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             brief = title.rstrip(".") + "."
-            if (phrase and phrase in title.lower() and cutoff <= seen <= now
+            if (phrase and re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", title.lower())
+                    and cutoff <= seen <= end and not web_evidence.INJECTION.search(title)
                     and not web_evidence.UNSAFE.search(title)
                     and len(title.split()) >= 5 and plain_brief(brief) == brief):
                 return f'GDELT indexed this headline on {seen.date()} [1]: {title}', [link], brief
         raise missing
-    tokens = terms(plan.topic)
+    tokens = topic_terms(plan.topic)
     stats = miner_trace.retrieval(plan.category)
-    request = web_facts.intent(plan.topic)
-    software = web_updates.release_query(plan.topic)
-    research = web_updates.research_query(plan.topic)
+    topic = without_period(plan.topic)
+    request = web_facts.intent(topic)
+    software = web_updates.release_query(topic)
+    research = web_updates.research_query(topic)
+    limits = window(plan.topic, datetime.now(timezone.utc))
+    needs_date = plan.category in ("fulltext", "phrase", "expansion") and bool(NOW.search(plan.topic))
+    check_period = needs_date or PERIOD.search(plan.topic)
     causal = plan.topic.startswith(("why ", "what causes "))
     abbreviation = acronym(plan.topic)
     if causal:
@@ -221,15 +240,13 @@ def evidence(plan, data, missing):
                 rejected["unsafe_or_uncertain"] += 1
                 continue
             if not web_evidence.temporal(plan.topic, sentence):
+                stats["details"]["year_or_tense"] += 1
                 rejected["date"] += 1
                 continue
-            if plan.category == "fulltext" and NOW.search(plan.topic):
-                # A recent page edit cannot establish when an event occurred.
-                today = datetime.now(timezone.utc)
-                if not any(day in sentence for day in (
-                        today.strftime("%B %d, %Y"), today.strftime("%d %B %Y"), today.date().isoformat())):
-                    rejected["date"] += 1
-                    continue
+            if check_period and not passage_in_window(sentence, limits, require_date=needs_date):
+                rejected["date"] += 1
+                stats["details"]["passage_date"] += 1
+                continue
 
             if cells and not request:
                 rejected["table"] += 1
@@ -239,7 +256,7 @@ def evidence(plan, data, missing):
                     fact = web_updates.release(software, sentence, url)
                 elif request:
                     fact = (web_facts.table_fact(request, heading, cells) if cells else
-                            web_facts.bind(request, plan.topic, sentence, context, heading))
+                            web_facts.bind(request, topic, sentence, context, heading))
                 else:
                     fact = publication
                 if not fact:
@@ -252,7 +269,8 @@ def evidence(plan, data, missing):
                 if brief != sentence:
                     brief = fact.short if plain_brief(fact.short) == fact.short else None
             else:
-                score = web_evidence.relevance(plan.topic, tokens, sentence, title + " " + context, terms)
+                score = web_evidence.relevance(topic, tokens, sentence, title + "\n" + context,
+                                               terms, stats["details"])
                 if not score:
                     rejected["relevance"] += 1
                     continue
@@ -303,9 +321,10 @@ def general_sentence(topic, sentence, tokens, causal, abbreviation):
             r"\b(?:because|due to|caused by|occurs? when|result(?:s|ing)? from|owing to|explained by)\b",
             sentence, re.I):
         return None
-    if (re.match(r"how (?:do|does|did|can|is|are) ", topic)
+    if (re.match(r"how (?:do|does|did|can|is|are|to|should) ", topic)
             and not web_evidence.COMPARISON.search(topic) and not re.search(
-            r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)",
+            r"\b(?:by (?!the (?:band|author))|using|through|process|converts?|transfers?|removes?)"
+            r"|^to [^,]{3,90}, (?:use|run|open|select|install|add|set|choose|enable|check)\b",
             sentence, re.I)):
         return None
     if topic.startswith("which ") and len(tokens) == 2:

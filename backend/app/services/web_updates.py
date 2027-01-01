@@ -15,6 +15,12 @@ UNRELEASED = re.compile(r"\b(?:no|planned|expected|upcoming|future|scheduled|exp
 
 
 def release_query(text):
+    text = text.removesuffix(" on github")
+    text = re.sub(r"\bgithub (?=release\b)", "", text)
+    text = re.sub(r"^(?:what is )?([\w.+#-]+)'s (latest|current) (stable )?(release|version)$",
+                  r"\2 \3\4 of \1", text)
+    text = re.sub(r"^(?:what is (?:the )?)?(latest|current) ([\w.+#-]+) stable (release|version)$",
+                  r"\1 stable \3 of \2", text)
     prefix = rf"(?:what is (?:the )?)?(?:latest|current) (?:({CHANNEL}) )?"
     match = re.fullmatch(prefix + r"(?:pypi )?(?:release|version|build) (?:of|for) (?:the )?(.+)", text)
     if not match:

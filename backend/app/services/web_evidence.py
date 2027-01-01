@@ -4,7 +4,7 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
-from .search_policy import NOW, YEAR
+from .search_policy import NOW, YEAR, without_period
 from .web_facts import bind, intent, relationship
 
 EQUIVALENT = {
@@ -19,6 +19,18 @@ EQUIVALENT = {
     "host": ("hosted", "hosts", "hosting"),
 }
 CONCEPT = {term: key for key, group in EQUIVALENT.items() for term in (key, *group)}
+# These terms must occur in the passage itself. Unlike the context-enabled
+# concepts above, a title alone cannot supply an action or change its direction.
+PREDICATES = {
+    "benefit": ("benefits", "advantages", "advantage"),
+    "drawback": ("drawbacks", "disadvantages", "disadvantage"),
+    "resolve": ("resolves", "resolving", "fix", "fixes", "fixing"),
+    "reduce": ("reduces", "reducing", "decrease", "decreases", "lowering"),
+    "increase": ("increases", "increasing", "raise", "raises"),
+    "improve": ("improves", "improving", "enhance", "enhances"),
+    "schedule": ("scheduling", "schedules"),
+}
+PREDICATE = {term: key for key, group in PREDICATES.items() for term in (key, *group)}
 UNSAFE = re.compile(
     r"[<>@]|https?://|\.{3}|…|tvly-|github_pat_|"
     r"\b(?:click|subscribe|sign in|password|secret|bount(?:y|ies)|not|never|neither|"
@@ -101,7 +113,7 @@ def canonical(word):
 
 def temporal(text, sentence):
     """Publication metadata cannot prove the date of a historical event."""
-    years = YEAR.findall(text)
+    years = YEAR.findall(without_period(text))
     observed = YEAR.findall(sentence)
     if years:
         bound = re.search(r"\b(before|after|since) (\d{4})\b", text)
@@ -145,13 +157,25 @@ MODIFIERS = {"open", "available", "public", "online", "published", "main", "impo
              "month", "week", "year", "past", "last", "days", "date", "developments", "updates"}
 
 
-def relevance(text, tokens, sentence, context, terms):
+def relevance(text, tokens, sentence, context, terms, details=None):
     """Require direct entity and relation evidence, scoring supporting context separately."""
-    required = {canonical(t) for t in tokens if t not in MODIFIERS and not COMPARISON.fullmatch(t)}
+    def reject(reason):
+        if details is not None:
+            details[reason] += 1
+        return 0
+
+    technical = re.search(r"\b(?:fix|resolve|debug|troubleshoot|build|import|performance|compatibility)\b", text)
+
+    def concept(token):
+        if technical and token in {"issues", "issue", "errors", "error", "problems", "problem", "failure", "failures"}:
+            return "problem"
+        return PREDICATE.get(token) or canonical(token)
+
+    required = {concept(t) for t in tokens if t not in MODIFIERS and not COMPARISON.fullmatch(t)}
     if re.search(r"\b(?:before|after|since|from|between)\b", text):
         required -= set(YEAR.findall(text))
-    direct = {canonical(t) for t in terms(sentence)}
-    related = {canonical(t) for t in terms(context)}
+    direct = {concept(t) for t in terms(sentence)}
+    related = {concept(t) for t in terms(context)}
     if re.search(r"\b(?:no|neither)\b", sentence, re.I):
         return 0
     if text.startswith("how many ") and re.search(
@@ -181,15 +205,29 @@ def relevance(text, tokens, sentence, context, terms):
         return 0
     if not all(canonical(unit) in direct for unit in UNITS.findall(text)):
         return 0
+    # Accept an explicitly defined abbreviation only when this sentence
+    # actually uses it. A matching page title alone never supplies an entity.
+    if not required <= direct:
+        for alias in re.finditer(r"\b([A-Z]{2,8})s?\b", sentence):
+            code = alias[1]
+            definition = re.search(r"((?:[^\W\d_][\w-]* ){2,10})\(" + code + r"s?\)", context)
+            if definition:
+                words = definition[1].split()[-len(code):]
+                if "".join(w[0] for w in words).upper() == code:
+                    expanded = {concept(w.casefold()) for w in words}
+                    if expanded <= required - CONCEPT.keys() - PREDICATES.keys():
+                        direct.update(expanded)
     hits = required & direct
     coverage = required & (direct | related)
-    if len(hits) * 2 < len(required) or len(coverage) * 4 < len(required) * 3:
-        return 0
     anchors = required - CONCEPT.keys()
-    if not anchors <= direct or not required.intersection(CONCEPT) <= direct | related:
-        return 0
+    if not anchors <= direct:
+        return reject("predicate" if (anchors - direct) & PREDICATES.keys() else "entity")
+    if not required.intersection(CONCEPT) <= direct | related:
+        return reject("context")
     if required.intersection(CONCEPT) and not hits.intersection(CONCEPT):
-        return 0
+        return reject("concept")
+    if len(hits) * 2 < len(required) or len(coverage) * 4 < len(required) * 3:
+        return reject("coverage")
     return 2 * len(hits) + len(coverage)
 
 

@@ -25,7 +25,8 @@ def retrieval(provider):
     records = trace.setdefault("retrieval", {}) if trace is not None else {}
     if provider not in records:
         records[provider] = dict(http_status=None, results_returned=0, results_normalized=0,
-                                 candidate_sentences=0, rejected=Counter(), evidence_accepted=0)
+                                 candidate_sentences=0, rejected=Counter(), details=Counter(),
+                                 evidence_accepted=0)
     return records[provider]
 
 
@@ -70,5 +71,8 @@ class Trace:
             current.reset(token)
             if trace["status"] >= 400 and not trace["rejection"]:
                 trace["rejection"] = "internal" if trace["status"] >= 500 else "request"
+            for stats in trace.get("retrieval", {}).values():
+                if not stats["details"]:
+                    del stats["details"]
             trace["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 2)
             logger.info("miner_request %s", json.dumps(trace, separators=(",", ":")))

@@ -1,4 +1,5 @@
 """Privacy boundaries and time constraints shared by search providers."""
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import re
@@ -50,11 +51,32 @@ def safe_link(value):
                 or re.search(r"gh[pousr]_|github_pat_|tvly-|AKIA[A-Z0-9]{12,}", decoded, re.I))
 
 
-NOW = re.compile(r"\b(?:now|today|latest|current|recent|live|news|currently|yesterday|tomorrow|"
-                 r"(?:this|last|past) (?:week|month|year|\d+ days?))\b")
+COUNTS = {word: number for number, word in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve".split(), 1)}
+PERIOD = re.compile(
+    r"\b(?:(?:in|over|from|within|during|for) (?:the )?)?"
+    rf"(?P<period>past|last|this) (?:(?P<count>[1-9]\d{{0,3}}|{'|'.join(COUNTS)})[ -])?"
+    r"(?P<unit>minute|hour|day|week|month|year)s?\b", re.I)
+NOW = re.compile(r"\b(?:now|today|latest|current|recent|live|news|currently|yesterday|tomorrow)\b|"
+                 + PERIOD.pattern, re.I)
 VOLATILE = re.compile(r"\b(?:weather|forecast|temperature|stock price|share price|exchange rate|"
                       r"market price|live score|price of)\b")
 YEAR = re.compile(r"\b(?:1[0-9]{3}|20[0-9]{2})\b")
+
+
+def without_period(text):
+    """Strip only the bound duration, preserving quantities and product numbers."""
+    return " ".join(PERIOD.sub(" ", text).split()).strip(" ,")
+
+
+def period_start(now, count, unit):
+    if unit in ("month", "year"):
+        # A rolling month from March 31 starts on the last day of February.
+        year, month = divmod(now.year * 12 + now.month - 1 - count * (12 if unit == "year" else 1), 12)
+        if year < 1:
+            return datetime.min.replace(tzinfo=timezone.utc)
+        return now.replace(year=year, month=month + 1, day=min(now.day, monthrange(year, month + 1)[1]))
+    return now - timedelta(**{unit + "s": count})
 
 
 def window(text, now):
@@ -66,31 +88,29 @@ def window(text, now):
         return f"{day.date()}to{day.date()}", day, midnight - timedelta(microseconds=1)
     if "today" in text:
         return "pd", midnight, now
-    if "last week" in text or "last month" in text:
-        if "last week" in text:
-            end = midnight - timedelta(days=now.weekday())
-            start = end - timedelta(days=7)
+    period = PERIOD.search(text)
+    if period:
+        kind, count, unit = period.groups()
+        end = now
+        if count or kind == "past" or (kind == "last" and unit in {"minute", "hour", "day"}):
+            amount = COUNTS.get(count) or int(count or 1)
+            start = period_start(now, amount, unit)
         else:
-            end = midnight.replace(day=1)
-            start = (end - timedelta(days=1)).replace(day=1)
-        end -= timedelta(microseconds=1)
+            start = {
+                "minute": now.replace(second=0, microsecond=0),
+                "hour": now.replace(minute=0, second=0, microsecond=0),
+                "day": midnight,
+                "week": midnight - timedelta(days=now.weekday()),
+                "month": midnight.replace(day=1),
+                "year": midnight.replace(month=1, day=1),
+            }[unit]
+            if kind == "last":
+                end = start - timedelta(microseconds=1)
+                start = period_start(start, 1, unit)
         return f"{start.date()}to{end.date()}", start, end
-    if "this week" in text:
-        return "pw", midnight - timedelta(days=now.weekday()), now
-    if "this month" in text:
-        return "pm", midnight.replace(day=1), now
-    if "this year" in text:
-        return "py", midnight.replace(day=1, month=1), now
-    if match := re.search(r"\b(?:past|last) (\d{1,3}) days?\b", text):
-        start = now - timedelta(days=int(match[1]))
-        return f"{start.date()}to{now.date()}", start, now
     if re.search(r"\b(?:now|live|tomorrow)\b", text) or (VOLATILE.search(text) and not YEAR.search(text)):
         days = 1
-    elif "last year" in text:
-        start = midnight.replace(year=now.year-1, month=1, day=1)
-        end = midnight.replace(month=1, day=1) - timedelta(microseconds=1)
-        return f"{start.date()}to{end.date()}", start, end
-    elif re.search(r"\b(?:news|headlines|breaking|past week)\b", text):
+    elif re.search(r"\b(?:news|headlines|breaking)\b", text):
         days = 7
     elif re.search(r"\b(?:latest|recent) (?:research|papers|studies)\b", text):
         start = midnight - timedelta(days=89)
@@ -104,6 +124,37 @@ def window(text, now):
     else:
         return None, None, now
     return {1: "pd", 7: "pw", 31: "pm"}[days], now - timedelta(days=days), now
+
+
+# A dated index record can establish freshness for a report, but cannot
+# override a contrary event date. Encyclopedia revisions have no such signal.
+MONTH = (r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+         r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)")
+EVENT_DATE = re.compile(
+    rf"\b(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}} {MONTH} \d{{4}}|{MONTH} \d{{1,2}}, \d{{4}})\b", re.I)
+
+
+def passage_in_window(sentence, limits, *, require_date):
+    _, start, end = limits
+    if not start:
+        return not require_date
+    found = False
+    for match in EVENT_DATE.finditer(sentence):
+        for fmt in ("%Y-%m-%d", "%d %B %Y", "%B %d, %Y", "%d %b %Y", "%b %d, %Y"):
+            try:
+                day = datetime.strptime(match[0], fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        else:
+            return False
+        if not start <= day <= end:
+            return False
+        found = True
+    if require_date and not found:
+        return False
+    return all(start.year <= int(y) <= end.year for y in re.findall(
+        r"\b(?:in|on|during|since|from|until|before|after) ((?:19|20)\d\d)\b", sentence, re.I))
 
 
 def dated(row, limits):

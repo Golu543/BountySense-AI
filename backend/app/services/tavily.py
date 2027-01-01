@@ -75,7 +75,8 @@ def payload(query):
             else:
                 # The API describes strict after/before dates. Preserve boundary
                 # days here and enforce the exact inclusive UTC interval locally.
-                body["start_date"] = str(start.date() - timedelta(days=1))
+                if start.year > 1:
+                    body["start_date"] = str(start.date() - timedelta(days=1))
                 if end.date() < now.date():
                     body["end_date"] = str(end.date() + timedelta(days=1))
             body["filter_by_published_date"] = True
